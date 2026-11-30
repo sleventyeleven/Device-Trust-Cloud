@@ -21,6 +21,11 @@
 // X-Smallstep-Signature) keyed with the webhook's signing secret, and expects
 // {"allow": true|false} in reply. The tests build a request in step-ca's layout
 // around a generated CSR.
+//
+// Notifications: step-ca can also call a NOTIFYING webhook after it has issued a
+// certificate (or failed to). The server records each issued certificate in the
+// store's ledger, which stands in for the audit trail a managed CA would keep.
+// step-ca ignores a failed notification, so the ledger is best effort.
 package server
 
 import (
@@ -29,6 +34,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
@@ -49,6 +55,10 @@ import (
 const (
 	// ChallengePath is where step-ca should send SCEPCHALLENGE webhook calls.
 	ChallengePath = "/scep/challenge"
+	// NotifyPath is where step-ca should send NOTIFYING webhook calls, which report
+	// each issued certificate and each failure. Append ?provisioner=<name> to the
+	// URL, because step-ca does not say which provisioner a SCEP notification is for.
+	NotifyPath = "/scep/notify"
 	// HealthPath answers 200 without authentication.
 	HealthPath = "/healthz"
 
@@ -67,6 +77,7 @@ type State interface {
 	ActivePhrases(ctx context.Context, now time.Time) ([]store.Phrase, error)
 	Enroll(ctx context.Context, phraseID int64, host, txn string, pubkey []byte, now time.Time) (bool, error)
 	PinFor(ctx context.Context, host string) ([]byte, bool, error)
+	RecordIssued(ctx context.Context, c store.Issued) error
 }
 
 // Config configures a Handler.
@@ -136,6 +147,7 @@ func New(cfg Config) (*Handler, error) {
 	}
 	h := &Handler{cfg: cfg, secrets: secrets, mux: http.NewServeMux()}
 	h.mux.HandleFunc("POST "+ChallengePath, h.handleChallenge)
+	h.mux.HandleFunc("POST "+NotifyPath, h.handleNotify)
 	h.mux.HandleFunc("GET "+HealthPath, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
 	return h, nil
 }
@@ -172,18 +184,28 @@ func (h *Handler) validSignature(body []byte, sig []byte) bool {
 	return ok
 }
 
-func (h *Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
-	log := h.cfg.Logger
-
+// readSigned reads a request body and checks step-ca's signature on it. If it
+// returns false it has already answered the request.
+func (h *Handler) readSigned(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
-		return
+		return nil, false
 	}
 	sig, err := hex.DecodeString(r.Header.Get("X-Smallstep-Signature"))
 	if err != nil || !h.validSignature(body, sig) {
-		log.Warn("rejected request with a missing or bad signature", "remote", r.RemoteAddr)
+		h.cfg.Logger.Warn("rejected request with a missing or bad signature", "remote", r.RemoteAddr)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return nil, false
+	}
+	return body, true
+}
+
+func (h *Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
+	log := h.cfg.Logger
+
+	body, ok := h.readSigned(w, r)
+	if !ok {
 		return
 	}
 
@@ -207,6 +229,98 @@ func (h *Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(struct {
 		Allow bool `json:"allow"`
 	}{allow})
+}
+
+// The subset of step-ca's notification body this server reads.
+type notifyBody struct {
+	ProvisionerName        string `json:"provisionerName"`
+	X509CertificateRequest *struct {
+		Subject struct {
+			CommonName string `json:"commonName"`
+		} `json:"subject"`
+	} `json:"x509CertificateRequest"`
+	X509Certificate *struct {
+		Raw []byte `json:"raw"` // DER, base64 in JSON
+	} `json:"x509Certificate"`
+	SCEPTransactionID    string `json:"scepTransactionID"`
+	SCEPErrorCode        int    `json:"scepErrorCode"`
+	SCEPErrorDescription string `json:"scepErrorDescription"`
+}
+
+// handleNotify records a certificate step-ca issued, or logs a failure. Nothing
+// here can change what step-ca did, so every authenticated call is answered 200
+// unless the ledger could not be written.
+func (h *Handler) handleNotify(w http.ResponseWriter, r *http.Request) {
+	log := h.cfg.Logger
+
+	body, ok := h.readSigned(w, r)
+	if !ok {
+		return
+	}
+	var n notifyBody
+	if err := json.Unmarshal(body, &n); err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	// step-ca does not put the provisioner's name in a SCEP notification, so each
+	// provisioner's webhook URL carries it: /scep/notify?provisioner=<name>.
+	if n.ProvisionerName == "" {
+		if p := r.URL.Query().Get("provisioner"); len(p) <= 128 {
+			n.ProvisionerName = p
+		}
+	}
+
+	switch {
+	case n.X509Certificate != nil && len(n.X509Certificate.Raw) > 0:
+		cert, err := x509.ParseCertificate(n.X509Certificate.Raw)
+		if err != nil {
+			log.Warn("notification carried an unreadable certificate", "error", err)
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		name := cert.Subject.CommonName
+		if name == "" && n.X509CertificateRequest != nil {
+			name = n.X509CertificateRequest.Subject.CommonName
+		}
+		host, herr := challenge.NormalizeSerial(name)
+		if herr != nil {
+			host = name
+		}
+		keyHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		issued := store.Issued{
+			Serial:      strings.ToLower(cert.SerialNumber.Text(16)),
+			Host:        host,
+			Provisioner: n.ProvisionerName,
+			Txn:         n.SCEPTransactionID,
+			NotBefore:   cert.NotBefore.UTC(),
+			NotAfter:    cert.NotAfter.UTC(),
+			KeySHA256:   hex.EncodeToString(keyHash[:]),
+			DNSNames:    cert.DNSNames,
+			RecordedAt:  h.cfg.Now().UTC(),
+		}
+		if err := h.cfg.State.RecordIssued(r.Context(), issued); err != nil {
+			log.Error("could not record issued certificate", "error", err, "serial", issued.Serial)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		log.Info("scep issued", "serial", issued.Serial, "hostname", host, "provisioner", n.ProvisionerName,
+			"not_after", issued.NotAfter.Format(time.RFC3339), "key_sha256", issued.KeySHA256[:16],
+			"transaction", n.SCEPTransactionID)
+	case n.SCEPErrorCode != 0 || n.SCEPErrorDescription != "":
+		host := ""
+		if n.X509CertificateRequest != nil {
+			host = strings.ToUpper(strings.TrimSpace(n.X509CertificateRequest.Subject.CommonName))
+		}
+		log.Warn("scep failed", "hostname", host, "provisioner", n.ProvisionerName, "code", n.SCEPErrorCode,
+			"description", n.SCEPErrorDescription, "transaction", n.SCEPTransactionID)
+	default:
+		log.Info("scep notification with nothing to record", "provisioner", n.ProvisionerName, "transaction", n.SCEPTransactionID)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(struct {
+		Allow bool `json:"allow"`
+	}{true})
 }
 
 // identify returns the normalised hostname the request claims, after checking

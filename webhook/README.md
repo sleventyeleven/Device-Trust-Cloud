@@ -184,6 +184,7 @@ gcloud compute ssh step-ca --zone us-central1-a --tunnel-through-iap
 | Stop a phrase now | `sudo dtw phrase revoke <id>` |
 | Who enrolled with which phrase, when | `sudo dtw uses list` |
 | Which key each host enrolled with | `sudo dtw pins list` |
+| Which certificates step-ca issued (needs the notification webhook below) | `sudo dtw issued list [-n 20]` |
 | Let a host enroll again with a used phrase (issuance failed) | `sudo dtw uses reset <hostname>` |
 | Make a host enroll again before it can renew | `sudo dtw pins clear <hostname>` |
 | Add or remove devices | add a new version of the `step-ca-dtw-devices` secret: `gcloud secrets versions add step-ca-dtw-devices --data-file=devices.csv`; the VM picks it up within 5 minutes (`sudo /usr/local/bin/dtw-refresh` to apply it now) |
@@ -211,9 +212,36 @@ device-trust-webhook serve -devices devices.csv -db webhook.db \
 | `-insecure-http` | plain HTTP, for local testing only |
 | `-no-signing-secret` | accept step-ca's empty-key signature (see below) |
 | `-signing-secrets-file`, `DTW_SIGNING_SECRETS` | signing secret(s); step-ca makes one per webhook |
-| `-db` | SQLite database (env `DTW_DB`); phrases are stored in plaintext because they must be recomputable, so keep it on a private volume (created mode 0600) |
+| `-db` | where the state lives (env `DTW_DB`): a SQLite file, `firestore://PROJECT[/DATABASE]` or `dynamodb://TABLE?region=REGION`; see "Where the state lives". Phrases are stored in plaintext because they must be recomputable, so protect it: a SQLite file is created mode 0600 |
 
 Logs never contain phrases, challenges, keys or serial numbers.
+
+### Where the state lives
+
+Phrases, their uses, the pinned keys and the issuance ledger go in a `Store`, chosen by the `-db` target. All three behave the same, and the same test suite runs against each:
+
+| Target | Use it when | Notes |
+| --- | --- | --- |
+| `webhook.db` or `sqlite:webhook.db` | one VM with a persistent disk (what the Terraform in this repo builds) | pure Go, no cgo |
+| `firestore://PROJECT[/DATABASE]` | the server runs in containers that start and stop on demand (for example Cloud Run) | native-mode database; collections are prefixed `dtw_` (`?prefix=` changes it); Google application default credentials; needs no index |
+| `dynamodb://TABLE?region=REGION` | the same, on AWS (for example ECS Fargate) | one table with string keys `pk` and `sk`; Terraform should create it, `&create=1` makes it for development, `&endpoint=URL` points at DynamoDB Local |
+
+Everything that has to be atomic is: enrolling a host uses a phrase and pins its key in one transaction, so a phrase stays single use even when several requests race for it (8 concurrent attempts, exactly one allowed, verified on SQLite, real Firestore, DynamoDB Local and real DynamoDB). The admin commands (`dtw phrase new`, `pins list`, ...) take the same `-db` target, so with Firestore or DynamoDB they run from an administrator's laptop with ordinary cloud credentials and no SSH session.
+
+### The issuance ledger
+
+A managed CA keeps a record of what it issued; step-ca running as its own CA does not. step-ca can, however, call a second webhook of kind `NOTIFYING` after each SCEP request, and the server accepts it at `/scep/notify`: for a success it records the certificate (serial, host, provisioner, validity, a SHA-256 of its public key, and the SCEP transaction ID) in the store; for a failure it only logs the error code and description. List it with `dtw issued list`.
+
+```json
+"options": { "webhooks": [
+  { "name": "device-trust-challenge", "kind": "SCEPCHALLENGE", "url": "https://.../scep/challenge", "certType": "X509" },
+  { "name": "device-trust-notify",    "kind": "NOTIFYING",     "url": "https://.../scep/notify?provisioner=device-trust-scep", "certType": "X509" }
+] }
+```
+
+step-ca does not say which provisioner a SCEP notification belongs to, so put it in the URL as `?provisioner=<name>`; the ledger records it from there.
+
+step-ca ignores a notification that fails (it is "not critical", per its source), so the ledger is best effort: treat a missing entry as a prompt to look at the CA's own logs, not as proof that nothing was issued. The Terraform in this repo does not add the notify webhook yet.
 
 ### How the webhook authenticates step-ca
 
@@ -274,6 +302,20 @@ This limits exposure; it is **not device attestation**. For enrollment, the host
 cd webhook
 go test ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o device-trust-webhook .
+```
+
+The Firestore and DynamoDB tests need a service to talk to, so they run only when asked; SQLite always runs:
+
+```bash
+# Firestore: a real native-mode database (the test creates its own collections and removes them)
+DTW_TEST_FIRESTORE_PROJECT=my-project DTW_TEST_FIRESTORE_DATABASE=my-test-db go test ./internal/store/
+
+# DynamoDB: DynamoDB Local (creates and deletes its own tables)
+docker run -d --rm -p 8000:8000 amazon/dynamodb-local
+DTW_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 go test ./internal/store/
+
+# or real DynamoDB in a region (creates and deletes its own tables)
+DTW_TEST_DYNAMODB_REGION=us-east-2 go test ./internal/store/
 ```
 
 The tests generate every secret, the device identity and a request in step-ca's layout (around a freshly made CSR) when they start, so nothing secret-shaped or captured from a real machine is checked in. The layout itself is exercised against a real step-ca in the deployment tests.

@@ -213,3 +213,42 @@ func TestUsageAndServeRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestIssuedList(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "issued.db")
+	environ := map[string]string{"DTW_DB": db}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, now := context.Background(), time.Now().UTC().Truncate(time.Second)
+	for i, serial := range []string{"aa11", "bb22"} {
+		if err := st.RecordIssued(ctx, store.Issued{
+			Serial: serial, Host: cliHost, Provisioner: "enroll", NotBefore: now, NotAfter: now.Add(time.Hour),
+			KeySHA256: strings.Repeat("ab", 32), RecordedAt: now.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+
+	r := runCLI(t, "", environ, "issued", "list")
+	if r.code != 0 || !strings.Contains(r.out, "aa11") || !strings.Contains(r.out, "bb22") || !strings.Contains(r.out, cliHost) {
+		t.Fatalf("issued list: %+v", r)
+	}
+	if !strings.Contains(r.out, strings.Repeat("ab", 8)) || strings.Contains(r.out, strings.Repeat("ab", 9)) {
+		t.Errorf("key hash should be shortened to 16 characters: %q", r.out)
+	}
+	if strings.Index(r.out, "bb22") > strings.Index(r.out, "aa11") {
+		t.Errorf("newest should come first: %q", r.out)
+	}
+	if r := runCLI(t, "", environ, "issued", "list", "-n", "1"); strings.Contains(r.out, "aa11") || !strings.Contains(r.out, "bb22") {
+		t.Errorf("-n 1 should show only the newest: %+v", r)
+	}
+	if r := runCLI(t, "", environ, "issued"); r.code != 2 {
+		t.Errorf("no subcommand: %+v", r)
+	}
+	if r := runCLI(t, "", environ, "issued", "purge"); r.code != 2 {
+		t.Errorf("unknown subcommand: %+v", r)
+	}
+}

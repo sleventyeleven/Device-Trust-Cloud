@@ -25,10 +25,12 @@ Usage: device-trust-webhook <command> [flags]
   uses reset <hostname> let a host enroll again with a phrase it has already used
   pins list             show the key each host enrolled with (what renewals must match)
   pins clear <hostname> forget a host's key; it must enroll again before it can renew
+  issued list           list the certificates step-ca reported issuing (the ledger)
   challenge <serial>    print the challenge for a device serial number
 
-Every command accepts -h. The database is -db or $DTW_DB
-(default device-trust-webhook.db). Secrets (the step-ca signing secret, phrases)
+Every command accepts -h. The state lives in -db or $DTW_DB: a SQLite file
+(default device-trust-webhook.db), firestore://PROJECT[/DATABASE] or
+dynamodb://TABLE?region=REGION, so the server can run in containers with no disk. Secrets (the step-ca signing secret, phrases)
 are read from the environment or a file, never from flags.
 `
 
@@ -62,6 +64,8 @@ func run(args []string, e env) int {
 		err = cmdUses(rest, e)
 	case "pins":
 		err = cmdPins(rest, e)
+	case "issued":
+		err = cmdIssued(rest, e)
 	case "challenge":
 		err = cmdChallenge(rest, e)
 	default:
