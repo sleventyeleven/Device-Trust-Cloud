@@ -1,0 +1,6 @@
+# Public results of scripts/pki.sh (root.crt, intermediate.crt, a CSR). Nothing secret, but generated.
+pki-out/
+
+# The repository-wide rules ignore *.md and Dockerfile*; these belong to the deployment.
+!README.md
+!Dockerfile

@@ -1,0 +1,263 @@
+# ---------------------------------------------------------------------------
+# General
+# ---------------------------------------------------------------------------
+
+variable "region" {
+  description = "AWS region for everything in this root"
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "aws_profile" {
+  description = "Optional AWS CLI profile for the provider. Leave empty to use the default credential chain"
+  type        = string
+  default     = ""
+}
+
+variable "name" {
+  description = "Name prefix for every resource, and the path segment of the SSM parameters (/dtw/<name>/...)"
+  type        = string
+  default     = "dtw-lite"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{2,28}$", var.name))
+    error_message = "name must be 3-29 characters: lowercase letters, digits and hyphens, starting with a letter."
+  }
+}
+
+variable "tags" {
+  description = "Tags applied to every resource through the provider's default_tags"
+  type        = map(string)
+  default     = { project = "dtw" }
+}
+
+variable "permissions_boundary_arn" {
+  description = "Permissions boundary to attach to the IAM roles this root creates. Required when the deploying identity may only create roles with a boundary"
+  type        = string
+  default     = ""
+}
+
+# ---------------------------------------------------------------------------
+# PKI custody
+# ---------------------------------------------------------------------------
+
+variable "root_mode" {
+  description = <<-EOT
+    Where the root key lives.
+      kms      - a non-exportable KMS key in this account signs the intermediate once (scripts/pki.sh init).
+                 Disable it afterwards with root_key_enabled = false.
+      external - no root key here. You hold the root elsewhere (offline, an HSM, another account, a managed CA)
+                 and sign the intermediate's CSR yourself; scripts/pki.sh init walks through it.
+  EOT
+  type        = string
+  default     = "kms"
+
+  validation {
+    condition     = contains(["kms", "external"], var.root_mode)
+    error_message = "root_mode must be \"kms\" or \"external\"."
+  }
+}
+
+variable "root_key_enabled" {
+  description = "Whether the root KMS key can sign. Set to false after the intermediate is signed, and back to true only to sign the next intermediate. Ignored when root_mode is external"
+  type        = bool
+  default     = true
+}
+
+variable "key_spec" {
+  description = "KMS key spec of the root and intermediate keys"
+  type        = string
+  default     = "RSA_3072"
+
+  validation {
+    condition     = contains(["RSA_2048", "RSA_3072", "RSA_4096"], var.key_spec)
+    error_message = "key_spec must be RSA_2048, RSA_3072 or RSA_4096 (step-ca signs SCEP certificates with RSA)."
+  }
+}
+
+variable "kms_deletion_window_days" {
+  description = "Days a KMS key waits after deletion is requested (7-30). A pending-deletion key is not billed on AWS"
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.kms_deletion_window_days >= 7 && var.kms_deletion_window_days <= 30
+    error_message = "kms_deletion_window_days must be between 7 and 30."
+  }
+}
+
+variable "root_common_name" {
+  description = "Subject common name of the root certificate (used by scripts/pki.sh)"
+  type        = string
+  default     = "Device Trust Root CA"
+}
+
+variable "intermediate_common_name" {
+  description = "Subject common name of the intermediate certificate (used by scripts/pki.sh)"
+  type        = string
+  default     = "Device Trust Intermediate CA"
+}
+
+# ---------------------------------------------------------------------------
+# Network
+# ---------------------------------------------------------------------------
+
+variable "vpc_id" {
+  description = "VPC for the load balancer and task. Empty uses the region's default VPC"
+  type        = string
+  default     = ""
+}
+
+variable "subnet_ids" {
+  description = "At least two public subnets in different availability zones, for the ALB and the task. Empty uses the first two subnets of the VPC"
+  type        = list(string)
+  default     = []
+}
+
+variable "assign_public_ip" {
+  description = "Give the task a public IP so it can reach KMS, DynamoDB, Secrets Manager and ECR without a NAT gateway (about $33/month each). Its security group still accepts traffic only from the load balancer"
+  type        = bool
+  default     = true
+}
+
+variable "ingress_cidrs" {
+  description = "Source ranges allowed to reach the load balancer on 443. Devices are anywhere, so the default is the internet; narrow it when your fleet comes from known ranges"
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+# ---------------------------------------------------------------------------
+# Load balancer (HTTPS only: there is no port 80 listener)
+# ---------------------------------------------------------------------------
+
+variable "alb_certificate_arn" {
+  description = <<-EOT
+    ACM certificate for the HTTPS listener. Either a public ACM certificate for a domain you own, or the
+    certificate that scripts/pki.sh alb-cert imports (signed by the KMS intermediate; devices must trust the root,
+    which the install scripts already do). The script writes this into pki.auto.tfvars. The listener, and so the
+    service, is not created until this is set.
+  EOT
+  type        = string
+  default     = ""
+}
+
+variable "alb_tls_policy" {
+  description = "TLS policy of the HTTPS listener"
+  type        = string
+  default     = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+}
+
+variable "alb_deregistration_delay" {
+  description = "Seconds the load balancer keeps a draining task registered. SCEP requests are sub-second, and the default of 300 makes every deployment take about three minutes"
+  type        = number
+  default     = 30
+}
+
+variable "alb_deletion_protection" {
+  description = "Protect the load balancer from deletion. Turn on for production"
+  type        = bool
+  default     = false
+}
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
+
+variable "service_enabled" {
+  description = "Create the ECS service. Leave false for the first apply, run scripts/pki.sh and scripts/push-images.sh, then set true"
+  type        = bool
+  default     = false
+}
+
+variable "desired_count" {
+  description = "Number of tasks. One is enough for SCEP traffic; two removes the gap during a deployment at twice the compute cost"
+  type        = number
+  default     = 1
+}
+
+variable "task_cpu" {
+  description = "Task CPU units (256 = 0.25 vCPU)"
+  type        = number
+  default     = 256
+}
+
+variable "task_memory" {
+  description = "Task memory in MiB (must be a valid Fargate pairing with task_cpu)"
+  type        = number
+  default     = 512
+}
+
+variable "cpu_architecture" {
+  description = "X86_64 or ARM64. ARM64 is cheaper but needs images built for it (scripts/push-images.sh --platform linux/arm64); it has not been tested"
+  type        = string
+  default     = "X86_64"
+
+  validation {
+    condition     = contains(["X86_64", "ARM64"], var.cpu_architecture)
+    error_message = "cpu_architecture must be X86_64 or ARM64."
+  }
+}
+
+variable "stepca_image" {
+  description = "step-ca image. Empty uses the ECR repository created here, tag \"stepca\" (scripts/push-images.sh mirrors the pinned upstream image there)"
+  type        = string
+  default     = ""
+}
+
+variable "nginx_image" {
+  description = "nginx image that fronts step-ca. Empty uses the ECR repository, tag \"nginx\""
+  type        = string
+  default     = ""
+}
+
+variable "webhook_image" {
+  description = "device-trust-webhook image. Empty uses the ECR repository, tag \"webhook\""
+  type        = string
+  default     = ""
+}
+
+variable "log_retention_days" {
+  description = "Retention of the CloudWatch log group"
+  type        = number
+  default     = 30
+}
+
+# ---------------------------------------------------------------------------
+# Enrollment policy
+# ---------------------------------------------------------------------------
+
+variable "devices_file" {
+  description = "Path to the device allowlist CSV (hostname,serial per line), read at plan time. Required when service_enabled. Stored in Secrets Manager (64 KB limit, roughly 1,500 devices); changing it replaces the task"
+  type        = string
+  default     = ""
+}
+
+variable "enroll_provisioner" {
+  description = "SCEP provisioner name for enrollment"
+  type        = string
+  default     = "device-trust-scep"
+}
+
+variable "renew_provisioner" {
+  description = "SCEP provisioner name for renewal"
+  type        = string
+  default     = "device-trust-scep-renew"
+}
+
+variable "cert_lifetime" {
+  description = "Lifetime of issued device certificates as a Go duration. With no revocation endpoint in this design, keep it short"
+  type        = string
+  default     = "720h"
+}
+
+variable "state_point_in_time_recovery" {
+  description = "Enable point-in-time recovery on the DynamoDB table (about $0.20/GB-month; the table holds phrases, pins and the ledger and is tiny)"
+  type        = bool
+  default     = false
+}
+
+variable "state_deletion_protection" {
+  description = "Protect the DynamoDB table from deletion. Turn on for production"
+  type        = bool
+  default     = false
+}
