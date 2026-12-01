@@ -68,7 +68,7 @@ if creds=$(aws configure export-credentials --format env 2>/dev/null); then eval
 
 docker image inspect "$TOOLS_IMAGE" >/dev/null 2>&1 || {
   echo "Building the tools image (Smallstep CLI and KMS plugin)..."
-  docker build --quiet -t "$TOOLS_IMAGE" images/tools >/dev/null
+  docker build --quiet -t "$TOOLS_IMAGE" ../images/tools >/dev/null
 }
 
 step() {

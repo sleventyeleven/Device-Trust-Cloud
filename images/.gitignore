@@ -1,0 +1,2 @@
+# The repository-wide rules ignore Dockerfile*; these are shared by aws-lite and gcp-lite.
+!Dockerfile

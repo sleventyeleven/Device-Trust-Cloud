@@ -1,6 +1,6 @@
 # Build context is the repository's webhook/ directory:
-#   docker build -f aws-lite/images/webhook/Dockerfile webhook
-# (scripts/push-images.sh does this.)
+#   docker build -f images/webhook/Dockerfile webhook
+# (the push-images.sh scripts in aws-lite and gcp-lite do this.)
 FROM golang:1.26 AS build
 WORKDIR /src
 COPY go.mod go.sum ./

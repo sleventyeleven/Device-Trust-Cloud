@@ -15,7 +15,7 @@ telemetry for short-lived certificates, an issuance ledger and CloudTrail.
 
 ```
  device ──HTTPS 443──▶ ALB ──HTTP 8080──▶ Fargate task (one)
-                       (no port 80)        ├─ nginx     only /scep/* gets through
+                       (no port 80)        ├─ nginx     only /scep/* gets through; health check asks for SCEP
                                            ├─ step-ca   signs with the KMS intermediate, no database
                                            └─ webhook   per-device challenges, ledger ──▶ DynamoDB
  KMS: root key (optional) and intermediate key, both non-exportable
@@ -91,7 +91,7 @@ Point the SCEP profile at `enroll_url`, with the provisioner names as in
 `DTW_DB` set to `terraform output -raw webhook_db` (see `webhook/README.md`).
 
 `scripts/pki.sh` needs nothing installed beyond Docker: the Smallstep CLI and the KMS
-plugin run in a container built from `images/tools`.
+plugin run in a container built from `../images/tools`.
 
 ## Day-two operations
 
@@ -170,6 +170,12 @@ Run on a real AWS account (us-east-1, 2026-11-30), start to finish, then destroy
 
 Run locally against this root's rendered output, with an emulated KMS: the init script
 and `ca.json` in the real step-ca image, nginx, and the full enrollment flow.
+
+The load balancer's health check asks step-ca for the enrollment provisioner's SCEP
+capabilities (not just `/health`), because step-ca stays "healthy" when its SCEP
+provisioners fail to load. Checked locally only, against the exact failure the live run
+hit: 500 with a broken decrypter certificate while `/health` was 200, 200 when healthy,
+and 500 for a provisioner name that does not exist. It has not been re-run on AWS.
 
 Not yet proven: ARM64, the unattended renewal of the load balancer certificate (the
 script re-imports in place, but its re-import path was not exercised), `root_mode =

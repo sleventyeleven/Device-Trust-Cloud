@@ -1,0 +1,5 @@
+# Public results of scripts/pki.sh (root.crt, intermediate.crt, a CSR). Nothing secret, but generated.
+pki-out/
+
+# The repository-wide rules ignore *.md; this belongs to the deployment.
+!README.md

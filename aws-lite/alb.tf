@@ -32,8 +32,8 @@ resource "aws_lb_target_group" "this" {
   deregistration_delay = var.alb_deregistration_delay
 
   health_check {
-    # nginx answers this by asking step-ca's /health, so a healthy target
-    # means step-ca is up too.
+    # nginx answers this by asking step-ca for the enrollment provisioner's
+    # SCEP capabilities, so a healthy target is serving SCEP, not only running.
     path                = "/healthz"
     matcher             = "200"
     interval            = 10

@@ -45,12 +45,12 @@ docker tag "smallstep/step-ca:$STEPCA_VERSION" "$URL:stepca"
 docker push --quiet "$URL:stepca"
 
 echo "== nginx"
-docker build --quiet --platform "$PLATFORM" -t "$URL:nginx" images/nginx >/dev/null
+docker build --quiet --platform "$PLATFORM" -t "$URL:nginx" ../images/nginx >/dev/null
 docker push --quiet "$URL:nginx"
 
 echo "== webhook (built from $ROOT/webhook)"
 docker build --quiet --platform "$PLATFORM" --build-arg "TARGETARCH=$TARGETARCH" \
-  -f images/webhook/Dockerfile -t "$URL:webhook" "$ROOT/webhook" >/dev/null
+  -f ../images/webhook/Dockerfile -t "$URL:webhook" "$ROOT/webhook" >/dev/null
 docker push --quiet "$URL:webhook"
 
 echo

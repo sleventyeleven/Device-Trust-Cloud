@@ -111,6 +111,7 @@ locals {
       image            = local.nginx_image
       essential        = true
       portMappings     = [{ containerPort = local.nginx_port, protocol = "tcp" }]
+      environment      = [{ name = "DTW_SCEP_PROVISIONER", value = var.enroll_provisioner }]
       dependsOn        = [{ containerName = "stepca", condition = "START" }]
       logConfiguration = { logDriver = "awslogs", options = merge(local.log_options, { "awslogs-stream-prefix" = "nginx" }) }
     },
