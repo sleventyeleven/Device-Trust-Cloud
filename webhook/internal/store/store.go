@@ -125,6 +125,9 @@ type Store interface {
 	RecordIssued(ctx context.Context, c Issued) error
 	// ListIssued returns the ledger, newest first.
 	ListIssued(ctx context.Context) ([]Issued, error)
+	// GetIssued returns the ledger entry for a serial (lower-case hex, no leading
+	// zeros), and whether there is one.
+	GetIssued(ctx context.Context, serial string) (Issued, bool, error)
 
 	Close() error
 }

@@ -26,6 +26,11 @@
 // certificate (or failed to). The server records each issued certificate in the
 // store's ledger, which stands in for the audit trail a managed CA would keep.
 // step-ca ignores a failed notification, so the ledger is best effort.
+//
+// Validation (optional, off unless a token is configured): a relying party such
+// as an mTLS gateway can ask, through nginx's auth_request, whether a client
+// certificate it has already verified is still welcome. This is what stands in
+// for revocation, since there is no CRL or OCSP. See handleValidate.
 package server
 
 import (
@@ -61,6 +66,23 @@ const (
 	NotifyPath = "/scep/notify"
 	// HealthPath answers 200 without authentication.
 	HealthPath = "/healthz"
+	// ValidatePath is the optional endpoint a gateway calls (GET, with the
+	// client certificate's serial number) to ask whether to accept a certificate
+	// it has already verified. It exists only when Config.ValidateToken is set.
+	ValidatePath = "/validate"
+	// ClientSerialHeader carries the serial number to validate. With nginx:
+	// proxy_set_header X-Client-Serial $ssl_client_serial;
+	ClientSerialHeader = "X-Client-Serial"
+	// DeviceHostHeader is set on an allowed response, so the gateway can pass the
+	// device's hostname on to the application with auth_request_set.
+	DeviceHostHeader = "X-Device-Host"
+	// ReasonHeader explains a refusal. It is for the gateway's logs; the device
+	// never sees it.
+	ReasonHeader = "X-Dtw-Reason"
+
+	// minValidateToken is the shortest bearer token accepted. A token made with
+	// `openssl rand -hex 32` is 64 characters.
+	minValidateToken = 24
 
 	maxBody = 1 << 20
 
@@ -78,6 +100,7 @@ type State interface {
 	Enroll(ctx context.Context, phraseID int64, host, txn string, pubkey []byte, now time.Time) (bool, error)
 	PinFor(ctx context.Context, host string) ([]byte, bool, error)
 	RecordIssued(ctx context.Context, c store.Issued) error
+	GetIssued(ctx context.Context, serial string) (store.Issued, bool, error)
 }
 
 // Config configures a Handler.
@@ -102,6 +125,10 @@ type Config struct {
 	// from any other provisioner is refused.
 	EnrollProvisioner string
 	RenewProvisioner  string
+
+	// ValidateToken turns on the /validate endpoint. Callers must present it as
+	// "Authorization: Bearer <token>". Empty leaves the endpoint off.
+	ValidateToken string
 
 	Now    func() time.Time // defaults to time.Now
 	Logger *slog.Logger     // defaults to slog.Default()
@@ -145,10 +172,16 @@ func New(cfg Config) (*Handler, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	if cfg.ValidateToken != "" && len(cfg.ValidateToken) < minValidateToken {
+		return nil, fmt.Errorf("server: the validation token must be at least %d characters (try: openssl rand -hex 32)", minValidateToken)
+	}
 	h := &Handler{cfg: cfg, secrets: secrets, mux: http.NewServeMux()}
 	h.mux.HandleFunc("POST "+ChallengePath, h.handleChallenge)
 	h.mux.HandleFunc("POST "+NotifyPath, h.handleNotify)
 	h.mux.HandleFunc("GET "+HealthPath, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	if cfg.ValidateToken != "" {
+		h.mux.HandleFunc("GET "+ValidatePath, h.handleValidate)
+	}
 	return h, nil
 }
 
@@ -321,6 +354,124 @@ func (h *Handler) handleNotify(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(struct {
 		Allow bool `json:"allow"`
 	}{true})
+}
+
+// handleValidate answers a gateway's question "is this certificate still
+// welcome?". The gateway has already checked the certificate's signature, chain
+// and validity, so all it sends is the serial number; this adds what a CRL
+// would have: the answer for a certificate that has not expired but should no
+// longer work. Answers (for nginx's auth_request, 2xx lets the request through,
+// 401 and 403 refuse it, anything else is treated as an error):
+//
+//	200  allowed; X-Device-Host names the device
+//	403  refused; X-Dtw-Reason says why (for the gateway's log)
+//	401  the bearer token is missing or wrong
+//	400  no usable serial number
+//	500  the database or allowlist could not be read (the gateway should fail closed)
+//
+// A certificate is allowed only if all of these hold:
+//
+//   - it is in the issuance ledger (so this server saw step-ca issue it; the
+//     ledger is best effort, so a certificate whose notification was lost is
+//     refused until the device renews, which fails closed)
+//   - it has not expired
+//   - its host is still on the allowlist (removing a host revokes its
+//     certificate here at once, not at its expiry)
+//   - the host still has an enrolled key, and it is the key in the certificate.
+//     Re-enrolling a host with a new key therefore revokes every certificate for
+//     the old key, and clearing the host's pin revokes them all.
+func (h *Handler) handleValidate(w http.ResponseWriter, r *http.Request) {
+	log := h.cfg.Logger
+
+	if !h.validToken(r.Header.Get("Authorization")) {
+		log.Warn("rejected a validation request with a missing or bad token", "remote", r.RemoteAddr)
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	serial, ok := normalizeCertSerial(r.Header.Get(ClientSerialHeader))
+	if !ok {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	host, allow, reason, err := h.validate(r.Context(), serial)
+	if err != nil {
+		log.Error("could not validate certificate", "error", err, "serial", serial)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	log.Info("scep validate", "allow", allow, "reason", reason, "serial", serial, "hostname", host)
+	if !allow {
+		w.Header().Set(ReasonHeader, reason)
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	w.Header().Set(DeviceHostHeader, host)
+	io.WriteString(w, "ok\n")
+}
+
+func (h *Handler) validToken(authorization string) bool {
+	const prefix = "Bearer "
+	if len(authorization) <= len(prefix) || !strings.EqualFold(authorization[:len(prefix)], prefix) {
+		return false
+	}
+	// Hash both sides so the comparison takes the same time whatever the length.
+	got := sha256.Sum256([]byte(strings.TrimSpace(authorization[len(prefix):])))
+	want := sha256.Sum256([]byte(h.cfg.ValidateToken))
+	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
+}
+
+// normalizeCertSerial turns a serial number as a gateway presents it (nginx's
+// $ssl_client_serial is upper-case hex, possibly zero padded) into the form the
+// ledger keeps: lower-case hex without leading zeros.
+func normalizeCertSerial(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || len(s) > 64 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	if s = strings.TrimLeft(s, "0"); s == "" {
+		s = "0"
+	}
+	return s, true
+}
+
+// validate returns the host the certificate was issued to, whether to allow it,
+// and a short reason. The error is non-nil only for internal failures.
+func (h *Handler) validate(ctx context.Context, serial string) (host string, allow bool, reason string, err error) {
+	c, found, err := h.cfg.State.GetIssued(ctx, serial)
+	if err != nil {
+		return "", false, "", err
+	}
+	if !found {
+		return "", false, "certificate is not in the issuance ledger", nil
+	}
+	host = c.Host
+	if !h.cfg.Now().Before(c.NotAfter) {
+		return host, false, "certificate has expired", nil
+	}
+	if _, listed, err := h.cfg.Allowlist.Lookup(host); err != nil {
+		return host, false, "", err
+	} else if !listed {
+		return host, false, "host is no longer on the allowlist", nil
+	}
+	pinned, ok, err := h.cfg.State.PinFor(ctx, host)
+	if err != nil {
+		return host, false, "", err
+	}
+	if !ok {
+		return host, false, "host has no enrolled key", nil
+	}
+	sum := sha256.Sum256(pinned)
+	if hex.EncodeToString(sum[:]) != c.KeySHA256 {
+		return host, false, "certificate is not for the key the host is enrolled with", nil
+	}
+	return host, true, "certificate is current", nil
 }
 
 // identify returns the normalised hostname the request claims, after checking

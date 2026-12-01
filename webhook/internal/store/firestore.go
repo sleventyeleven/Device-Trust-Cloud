@@ -389,23 +389,38 @@ func (s *Firestore) ListIssued(ctx context.Context) ([]Issued, error) {
 		if err != nil {
 			return nil, err
 		}
-		m := d.Data()
-		c := Issued{
-			NotBefore: fromTS(asInt64(m["not_before"])), NotAfter: fromTS(asInt64(m["not_after"])),
-			RecordedAt: fromTS(asInt64(m["recorded_at"])),
-		}
-		c.Serial, _ = m["serial"].(string)
-		c.Host, _ = m["host"].(string)
-		c.Provisioner, _ = m["provisioner"].(string)
-		c.Txn, _ = m["txn"].(string)
-		c.KeySHA256, _ = m["key_sha256"].(string)
-		if names, _ := m["dns_names"].(string); names != "" {
-			c.DNSNames = strings.Split(names, ",")
-		}
-		out = append(out, c)
+		out = append(out, issuedFromDoc(d.Data()))
 	}
 	sortIssued(out)
 	return out, nil
+}
+
+// GetIssued returns the ledger entry for a serial.
+func (s *Firestore) GetIssued(ctx context.Context, serial string) (Issued, bool, error) {
+	snap, err := s.col("issued").Doc(docID(serial)).Get(ctx)
+	if notFound(err) {
+		return Issued{}, false, nil
+	}
+	if err != nil {
+		return Issued{}, false, err
+	}
+	return issuedFromDoc(snap.Data()), true, nil
+}
+
+func issuedFromDoc(m map[string]any) Issued {
+	c := Issued{
+		NotBefore: fromTS(asInt64(m["not_before"])), NotAfter: fromTS(asInt64(m["not_after"])),
+		RecordedAt: fromTS(asInt64(m["recorded_at"])),
+	}
+	c.Serial, _ = m["serial"].(string)
+	c.Host, _ = m["host"].(string)
+	c.Provisioner, _ = m["provisioner"].(string)
+	c.Txn, _ = m["txn"].(string)
+	c.KeySHA256, _ = m["key_sha256"].(string)
+	if names, _ := m["dns_names"].(string); names != "" {
+		c.DNSNames = strings.Split(names, ",")
+	}
+	return c
 }
 
 func sortIssued(out []Issued) {

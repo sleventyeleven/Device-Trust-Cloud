@@ -435,14 +435,30 @@ func (s *DynamoDB) ListIssued(ctx context.Context) ([]Issued, error) {
 	}
 	var out []Issued
 	for _, it := range items {
-		c := Issued{Serial: getS(it, "serial"), Host: getS(it, "host"), Provisioner: getS(it, "provisioner"), Txn: getS(it, "txn"),
-			NotBefore: fromTS(getN(it, "not_before")), NotAfter: fromTS(getN(it, "not_after")),
-			KeySHA256: getS(it, "key_sha256"), RecordedAt: fromTS(getN(it, "recorded_at"))}
-		if names := getS(it, "dns_names"); names != "" {
-			c.DNSNames = strings.Split(names, ",")
-		}
-		out = append(out, c)
+		out = append(out, issuedFromItem(it))
 	}
 	sortIssued(out)
 	return out, nil
+}
+
+// GetIssued returns the ledger entry for a serial.
+func (s *DynamoDB) GetIssued(ctx context.Context, serial string) (Issued, bool, error) {
+	got, err := s.c.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.table, Key: key("ISSUED", serial), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return Issued{}, false, err
+	}
+	if len(got.Item) == 0 {
+		return Issued{}, false, nil
+	}
+	return issuedFromItem(got.Item), true, nil
+}
+
+func issuedFromItem(it map[string]types.AttributeValue) Issued {
+	c := Issued{Serial: getS(it, "serial"), Host: getS(it, "host"), Provisioner: getS(it, "provisioner"), Txn: getS(it, "txn"),
+		NotBefore: fromTS(getN(it, "not_before")), NotAfter: fromTS(getN(it, "not_after")),
+		KeySHA256: getS(it, "key_sha256"), RecordedAt: fromTS(getN(it, "recorded_at"))}
+	if names := getS(it, "dns_names"); names != "" {
+		c.DNSNames = strings.Split(names, ",")
+	}
+	return c
 }

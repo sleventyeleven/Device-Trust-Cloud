@@ -372,6 +372,15 @@ func TestLedger(t *testing.T) {
 			len(g.DNSNames) != 2 || g.DNSNames[1] != "host-a.corp.example" {
 			t.Errorf("entry did not round-trip: %+v", g)
 		}
+		// A single entry can be fetched by serial, and a missing one is "not found", not an error.
+		one, ok, err := s.GetIssued(ctx, "0a1b")
+		if err != nil || !ok || one.Host != a.Host || one.KeySHA256 != a.KeySHA256 || !one.NotAfter.Equal(a.NotAfter) ||
+			len(one.DNSNames) != 2 || one.Provisioner != a.Provisioner || one.Txn != a.Txn {
+			t.Errorf("GetIssued = %+v, %v, %v", one, ok, err)
+		}
+		if _, ok, err := s.GetIssued(ctx, "ffff"); err != nil || ok {
+			t.Errorf("GetIssued of an unknown serial = %v, %v", ok, err)
+		}
 		// Recording the same serial again replaces it rather than adding a second entry.
 		a.Host = "HOST-A2"
 		if err := s.RecordIssued(ctx, a); err != nil {

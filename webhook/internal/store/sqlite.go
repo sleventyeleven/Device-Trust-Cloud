@@ -308,6 +308,30 @@ func (s *SQLite) RecordIssued(ctx context.Context, c Issued) error {
 	return err
 }
 
+// GetIssued returns the ledger entry for a serial.
+func (s *SQLite) GetIssued(ctx context.Context, serial string) (Issued, bool, error) {
+	var (
+		c           Issued
+		nb, na, rec int64
+		names       string
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT serial, host, provisioner, txn, not_before, not_after, key_sha256, dns_names, recorded_at
+		 FROM issued WHERE serial = ?`, serial).
+		Scan(&c.Serial, &c.Host, &c.Provisioner, &c.Txn, &nb, &na, &c.KeySHA256, &names, &rec)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Issued{}, false, nil
+	}
+	if err != nil {
+		return Issued{}, false, err
+	}
+	c.NotBefore, c.NotAfter, c.RecordedAt = fromTS(nb), fromTS(na), fromTS(rec)
+	if names != "" {
+		c.DNSNames = strings.Split(names, ",")
+	}
+	return c, true, nil
+}
+
 // ListIssued returns the ledger, newest first.
 func (s *SQLite) ListIssued(ctx context.Context) ([]Issued, error) {
 	rows, err := s.db.QueryContext(ctx,

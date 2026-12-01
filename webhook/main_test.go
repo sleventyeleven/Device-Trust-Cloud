@@ -192,20 +192,27 @@ func TestUsageAndServeRefusals(t *testing.T) {
 		}
 		return m
 	}
+	shortToken := with("")
+	shortToken["DTW_VALIDATE_TOKEN"] = "short"
+	emptyTokenFile := filepath.Join(dir, "empty-token")
+	os.WriteFile(emptyTokenFile, []byte("\n"), 0o600)
 	for name, tc := range map[string]struct {
 		env  map[string]string
 		args []string
 		want string
 	}{
-		"no allowlist":        {with("DTW_DEVICES"), []string{"-insecure-http", "-enroll-provisioner", "e"}, "allowlist is required"},
-		"no secret":           {with("DTW_SIGNING_SECRETS"), []string{"-insecure-http", "-enroll-provisioner", "e"}, "signing secret"},
-		"plain http refused":  {base, []string{"-enroll-provisioner", "e"}, "https webhook URLs"},
-		"cert without key":    {base, []string{"-enroll-provisioner", "e", "-tls-cert", "c.pem"}, "must be given together"},
-		"tls and insecure":    {base, []string{"-enroll-provisioner", "e", "-tls-cert", "c.pem", "-tls-key", "k.pem", "-insecure-http"}, "mutually exclusive"},
-		"unreadable tls pair": {base, []string{"-enroll-provisioner", "e", "-tls-cert", filepath.Join(dir, "no.pem"), "-tls-key", filepath.Join(dir, "no.key")}, "no.pem"},
-		"no provisioner":      {base, []string{"-insecure-http"}, "name the provisioner"},
-		"same name for both":  {base, []string{"-insecure-http", "-enroll-provisioner", "x", "-renew-provisioner", "x"}, "must be different"},
-		"bad allowlist":       {map[string]string{"DTW_DB": base["DTW_DB"], "DTW_DEVICES": filepath.Join(dir, "nope"), "DTW_SIGNING_SECRETS": "c2VjcmV0"}, []string{"-insecure-http", "-enroll-provisioner", "e"}, "nope"},
+		"validate token too short":   {shortToken, []string{"-insecure-http", "-enroll-provisioner", "e"}, "at least 24 characters"},
+		"validate token file empty":  {base, []string{"-insecure-http", "-enroll-provisioner", "e", "-validate-token-file", emptyTokenFile}, "is empty"},
+		"validate token file absent": {base, []string{"-insecure-http", "-enroll-provisioner", "e", "-validate-token-file", filepath.Join(dir, "no-token")}, "no-token"},
+		"no allowlist":               {with("DTW_DEVICES"), []string{"-insecure-http", "-enroll-provisioner", "e"}, "allowlist is required"},
+		"no secret":                  {with("DTW_SIGNING_SECRETS"), []string{"-insecure-http", "-enroll-provisioner", "e"}, "signing secret"},
+		"plain http refused":         {base, []string{"-enroll-provisioner", "e"}, "https webhook URLs"},
+		"cert without key":           {base, []string{"-enroll-provisioner", "e", "-tls-cert", "c.pem"}, "must be given together"},
+		"tls and insecure":           {base, []string{"-enroll-provisioner", "e", "-tls-cert", "c.pem", "-tls-key", "k.pem", "-insecure-http"}, "mutually exclusive"},
+		"unreadable tls pair":        {base, []string{"-enroll-provisioner", "e", "-tls-cert", filepath.Join(dir, "no.pem"), "-tls-key", filepath.Join(dir, "no.key")}, "no.pem"},
+		"no provisioner":             {base, []string{"-insecure-http"}, "name the provisioner"},
+		"same name for both":         {base, []string{"-insecure-http", "-enroll-provisioner", "x", "-renew-provisioner", "x"}, "must be different"},
+		"bad allowlist":              {map[string]string{"DTW_DB": base["DTW_DB"], "DTW_DEVICES": filepath.Join(dir, "nope"), "DTW_SIGNING_SECRETS": "c2VjcmV0"}, []string{"-insecure-http", "-enroll-provisioner", "e"}, "nope"},
 	} {
 		r := runCLI(t, "", tc.env, append([]string{"serve"}, tc.args...)...)
 		if r.code == 0 || !strings.Contains(r.errOut, tc.want) {
