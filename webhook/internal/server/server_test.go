@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -129,7 +130,7 @@ var (
 
 type env struct {
 	h      *Handler
-	store  *store.Store
+	store  store.Store
 	body   map[string]any // decoded fixture; tests modify it, then call do
 	secret string
 }
@@ -198,7 +199,11 @@ func (e *env) do(t *testing.T) *httptest.ResponseRecorder {
 }
 
 func (e *env) doRaw(body []byte, sig string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodPost, ChallengePath, bytes.NewReader(body))
+	return e.postTo(ChallengePath, body, sig)
+}
+
+func (e *env) postTo(path string, body []byte, sig string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 	r.Header.Set("X-Smallstep-Signature", sig)
 	w := httptest.NewRecorder()
 	e.h.ServeHTTP(w, r)
@@ -612,7 +617,7 @@ func TestEmptyKeySignatureOnlyWhenAllowed(t *testing.T) {
 	}
 
 	// With only the empty secret configured the server needs no real secret.
-	c := Config{Allowlist: fakeList{}, State: &store.Store{}, EnrollProvisioner: "a", AllowEmptySecret: true}
+	c := Config{Allowlist: fakeList{}, State: &store.SQLite{}, EnrollProvisioner: "a", AllowEmptySecret: true}
 	if _, err := New(c); err != nil {
 		t.Errorf("empty-secret-only config: %v", err)
 	}
@@ -623,7 +628,7 @@ type fakeList struct{}
 func (fakeList) Lookup(string) (allowlist.Device, bool, error) { return allowlist.Device{}, false, nil }
 
 func TestNewValidation(t *testing.T) {
-	ok := Config{Allowlist: fakeList{}, State: &store.Store{}, SigningSecrets: []string{enrollSecret},
+	ok := Config{Allowlist: fakeList{}, State: &store.SQLite{}, SigningSecrets: []string{enrollSecret},
 		EnrollProvisioner: "a", RenewProvisioner: "b"}
 	if _, err := New(ok); err != nil {
 		t.Fatalf("valid config: %v", err)
@@ -663,5 +668,156 @@ func TestLogsDoNotContainSecrets(t *testing.T) {
 		if strings.Contains(logs, secret) {
 			t.Errorf("logs contain a secret: %q", secret)
 		}
+	}
+}
+
+// notification builds the body step-ca sends to a NOTIFYING webhook after it
+// issued cert for the fixture device.
+func notification(t *testing.T, provisioner, txn string, der []byte) []byte {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"timestamp":              "2026-10-09T12:00:00Z",
+		"provisionerName":        provisioner,
+		"x509CertificateRequest": map[string]any{"subject": map[string]any{"commonName": fixtureHost}},
+		"x509Certificate":        map[string]any{"raw": base64.StdEncoding.EncodeToString(der)},
+		"scepTransactionID":      txn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func issuedCert(t *testing.T, host string, serial int64, notBefore, notAfter time.Time) (der []byte, keySHA string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: host}, DNSNames: []string{host},
+		NotBefore: notBefore, NotAfter: notAfter, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(spki)
+	return der, hex.EncodeToString(sum[:])
+}
+
+func TestNotifyRecordsTheIssuedCertificate(t *testing.T) {
+	e := newEnv(t, nil)
+	nb, na := now.Add(-time.Minute), now.Add(45*24*time.Hour)
+	der, keySHA := issuedCert(t, fixtureHost, 0xABCDEF, nb, na)
+	body := notification(t, enrollProv, "txn-n1", der)
+
+	w := e.postTo(NotifyPath, body, sign(enrollSecret, body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %q", w.Code, w.Body.String())
+	}
+	got, err := e.store.ListIssued(context.Background())
+	if err != nil || len(got) != 1 {
+		t.Fatalf("ledger = %+v, %v", got, err)
+	}
+	c := got[0]
+	if c.Serial != "abcdef" || c.Host != fixtureHost || c.Provisioner != enrollProv || c.Txn != "txn-n1" ||
+		c.KeySHA256 != keySHA || len(c.DNSNames) != 1 || c.DNSNames[0] != fixtureHost ||
+		!c.NotAfter.Equal(na.Truncate(time.Second)) || !c.RecordedAt.Equal(now) {
+		t.Errorf("ledger entry = %+v", c)
+	}
+
+	// step-ca may retry a notification; the same certificate is not recorded twice.
+	if w := e.postTo(NotifyPath, body, sign(enrollSecret, body)); w.Code != http.StatusOK {
+		t.Errorf("second delivery: status %d", w.Code)
+	}
+	if got, _ := e.store.ListIssued(context.Background()); len(got) != 1 {
+		t.Errorf("duplicate notification added an entry: %+v", got)
+	}
+}
+
+// step-ca leaves provisionerName empty in a SCEP notification, so the name comes
+// from the webhook URL.
+func TestNotifyTakesTheProvisionerFromTheURL(t *testing.T) {
+	e := newEnv(t, nil)
+	der, _ := issuedCert(t, fixtureHost, 0x42, now, now.Add(time.Hour))
+	body := notification(t, "", "txn-p", der)
+	if w := e.postTo(NotifyPath+"?provisioner="+renewProv, body, sign(enrollSecret, body)); w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	got, _ := e.store.ListIssued(context.Background())
+	if len(got) != 1 || got[0].Provisioner != renewProv {
+		t.Errorf("ledger = %+v, want provisioner %q", got, renewProv)
+	}
+}
+
+func TestNotifyRefusesWhatIsNotSigned(t *testing.T) {
+	e := newEnv(t, nil)
+	der, _ := issuedCert(t, fixtureHost, 1, now, now.Add(time.Hour))
+	body := notification(t, enrollProv, "t", der)
+
+	for name, sig := range map[string]string{
+		"no signature":    "",
+		"wrong signature": sign("d3Jvbmc=", body),
+		"not hex":         "zz",
+	} {
+		if w := e.postTo(NotifyPath, body, sig); w.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d, want 401", name, w.Code)
+		}
+	}
+	if got, _ := e.store.ListIssued(context.Background()); len(got) != 0 {
+		t.Errorf("an unauthenticated notification was recorded: %+v", got)
+	}
+}
+
+func TestNotifyHandlesFailuresAndJunk(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+
+	failure, _ := json.Marshal(map[string]any{
+		"provisionerName":        enrollProv,
+		"x509CertificateRequest": map[string]any{"subject": map[string]any{"commonName": fixtureHost}},
+		"scepTransactionID":      "t", "scepErrorCode": 2, "scepErrorDescription": "signing failed",
+	})
+	if w := e.postTo(NotifyPath, failure, sign(enrollSecret, failure)); w.Code != http.StatusOK {
+		t.Errorf("failure notification: status %d", w.Code)
+	}
+	empty := []byte(`{"provisionerName":"x"}`)
+	if w := e.postTo(NotifyPath, empty, sign(enrollSecret, empty)); w.Code != http.StatusOK {
+		t.Errorf("empty notification: status %d", w.Code)
+	}
+	if got, _ := e.store.ListIssued(ctx); len(got) != 0 {
+		t.Errorf("a failure or empty notification was recorded as an issued certificate: %+v", got)
+	}
+
+	garbage := []byte("not json")
+	if w := e.postTo(NotifyPath, garbage, sign(enrollSecret, garbage)); w.Code != http.StatusBadRequest {
+		t.Errorf("unparseable body: status %d, want 400", w.Code)
+	}
+	badCert := notification(t, enrollProv, "t", []byte("this is not a certificate"))
+	if w := e.postTo(NotifyPath, badCert, sign(enrollSecret, badCert)); w.Code != http.StatusBadRequest {
+		t.Errorf("unreadable certificate: status %d, want 400", w.Code)
+	}
+
+	// Only POST is routed.
+	r := httptest.NewRequest(http.MethodGet, NotifyPath, nil)
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, r)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET: status %d, want 405", w.Code)
+	}
+}
+
+func TestNotifyReportsALedgerFailure(t *testing.T) {
+	e := newEnv(t, nil)
+	e.store.Close() // the next write fails
+	der, _ := issuedCert(t, fixtureHost, 7, now, now.Add(time.Hour))
+	body := notification(t, enrollProv, "t", der)
+	if w := e.postTo(NotifyPath, body, sign(enrollSecret, body)); w.Code != http.StatusInternalServerError {
+		t.Errorf("status %d, want 500 so the failure is visible", w.Code)
 	}
 }

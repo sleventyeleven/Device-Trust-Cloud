@@ -304,7 +304,7 @@ fi
 # *their* login keychain, and without the admin-domain "-d" flag.
 #
 # Confirmed on a real Mac: this still prompts interactively for the user's
-# password or Touch ID (expected - see Known Limitations in Readme.md -
+# password or Touch ID (expected - see Known Limitations in TROUBLESHOOTING.md -
 # there is no fully unattended path for keychain trust changes), but it no
 # longer hits the hard, headless "no user interaction was possible" failure
 # that trusting the System keychain does.

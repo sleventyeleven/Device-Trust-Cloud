@@ -1,0 +1,24 @@
+# Copy to terraform.tfvars (git-ignored) and edit.
+
+region = "us-east-1"
+name   = "dtw-lite"
+
+# aws_profile              = "my-profile"
+# permissions_boundary_arn = "arn:aws:iam::123456789012:policy/my-boundary"
+
+# Where the root key lives: "kms" (a key in this account signs once, then is
+# disabled) or "external" (you hold the root elsewhere and sign the CSR).
+root_mode = "kms"
+
+# After scripts/pki.sh init has signed the intermediate, set this to false and
+# apply, so the root key cannot sign again.
+root_key_enabled = true
+
+# Your own VPC, with two public subnets in different zones. Empty uses the
+# default VPC.
+# vpc_id     = "vpc-0123456789abcdef0"
+# subnet_ids = ["subnet-aaaa", "subnet-bbbb"]
+
+# Second apply, after pki.sh init, push-images.sh and pki.sh alb-cert:
+# service_enabled = true
+# devices_file    = "devices.csv"   # hostname,serial per line

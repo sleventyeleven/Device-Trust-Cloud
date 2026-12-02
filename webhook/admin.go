@@ -45,7 +45,7 @@ func dbFlag(fs *flag.FlagSet, e env) *string {
 	if v := e.getenv("DTW_DB"); v != "" {
 		def = v
 	}
-	return fs.String("db", def, "path to the SQLite database (env DTW_DB)")
+	return fs.String("db", def, "where the state lives: a SQLite file, firestore://PROJECT[/DATABASE] or dynamodb://TABLE?region=R (env DTW_DB)")
 }
 
 func usageErr(e env, format string, a ...any) error {
@@ -326,6 +326,41 @@ func cmdPins(args []string, e env) error {
 	for _, p := range pins {
 		sum := sha256.Sum256(p.Key)
 		fmt.Fprintf(tw, "%s\t%x\t%s\t%d\n", p.Host, sum[:8], p.SetAt.Format(time.RFC3339), p.PhraseID)
+	}
+	return tw.Flush()
+}
+
+func cmdIssued(args []string, e env) error {
+	if len(args) == 0 || args[0] != "list" {
+		return usageErr(e, "usage: device-trust-webhook issued list [-db target] [-n count]")
+	}
+	fs := newFlags("issued list", e)
+	db := dbFlag(fs, e)
+	n := fs.Int("n", 0, "show only the newest n certificates (0 for all)")
+	if err := parse(fs, args[1:]); err != nil {
+		return err
+	}
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	issued, err := st.ListIssued(context.Background())
+	if err != nil {
+		return err
+	}
+	if *n > 0 && len(issued) > *n {
+		issued = issued[:*n]
+	}
+	tw := tabwriter.NewWriter(e.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "RECORDED\tHOST\tSERIAL\tEXPIRES\tPROVISIONER\tKEY SHA-256")
+	for _, c := range issued {
+		key := c.KeySHA256
+		if len(key) > 16 {
+			key = key[:16]
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", c.RecordedAt.Format(time.RFC3339), c.Host, c.Serial,
+			c.NotAfter.Format(time.RFC3339), c.Provisioner, key)
 	}
 	return tw.Flush()
 }

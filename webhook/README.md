@@ -184,6 +184,7 @@ gcloud compute ssh step-ca --zone us-central1-a --tunnel-through-iap
 | Stop a phrase now | `sudo dtw phrase revoke <id>` |
 | Who enrolled with which phrase, when | `sudo dtw uses list` |
 | Which key each host enrolled with | `sudo dtw pins list` |
+| Which certificates step-ca issued (needs the notification webhook below) | `sudo dtw issued list [-n 20]` |
 | Let a host enroll again with a used phrase (issuance failed) | `sudo dtw uses reset <hostname>` |
 | Make a host enroll again before it can renew | `sudo dtw pins clear <hostname>` |
 | Add or remove devices | add a new version of the `step-ca-dtw-devices` secret: `gcloud secrets versions add step-ca-dtw-devices --data-file=devices.csv`; the VM picks it up within 5 minutes (`sudo /usr/local/bin/dtw-refresh` to apply it now) |
@@ -211,9 +212,91 @@ device-trust-webhook serve -devices devices.csv -db webhook.db \
 | `-insecure-http` | plain HTTP, for local testing only |
 | `-no-signing-secret` | accept step-ca's empty-key signature (see below) |
 | `-signing-secrets-file`, `DTW_SIGNING_SECRETS` | signing secret(s); step-ca makes one per webhook |
-| `-db` | SQLite database (env `DTW_DB`); phrases are stored in plaintext because they must be recomputable, so keep it on a private volume (created mode 0600) |
+| `-validate-token-file`, `DTW_VALIDATE_TOKEN` | turns on `GET /validate` for a gateway's `auth_request`, protected by this bearer token (at least 24 characters; `openssl rand -hex 32`). **Off unless a token is given**; see "Validating a certificate" |
+| `-db` | where the state lives (env `DTW_DB`): a SQLite file, `firestore://PROJECT[/DATABASE]` or `dynamodb://TABLE?region=REGION`; see "Where the state lives". Phrases are stored in plaintext because they must be recomputable, so protect it: a SQLite file is created mode 0600 |
 
 Logs never contain phrases, challenges, keys or serial numbers.
+
+### Where the state lives
+
+Phrases, their uses, the pinned keys and the issuance ledger go in a `Store`, chosen by the `-db` target. All three behave the same, and the same test suite runs against each:
+
+| Target | Use it when | Notes |
+| --- | --- | --- |
+| `webhook.db` or `sqlite:webhook.db` | one VM with a persistent disk (what the Terraform in this repo builds) | pure Go, no cgo |
+| `firestore://PROJECT[/DATABASE]` | the server runs in containers that start and stop on demand (for example Cloud Run) | native-mode database; collections are prefixed `dtw_` (`?prefix=` changes it); Google application default credentials; needs no index |
+| `dynamodb://TABLE?region=REGION` | the same, on AWS (for example ECS Fargate) | one table with string keys `pk` and `sk`; Terraform should create it, `&create=1` makes it for development, `&endpoint=URL` points at DynamoDB Local |
+
+Everything that has to be atomic is: enrolling a host uses a phrase and pins its key in one transaction, so a phrase stays single use even when several requests race for it (8 concurrent attempts, exactly one allowed, verified on SQLite, real Firestore, DynamoDB Local and real DynamoDB). The admin commands (`dtw phrase new`, `pins list`, ...) take the same `-db` target, so with Firestore or DynamoDB they run from an administrator's laptop with ordinary cloud credentials and no SSH session.
+
+### The issuance ledger
+
+A managed CA keeps a record of what it issued; step-ca running as its own CA does not. step-ca can, however, call a second webhook of kind `NOTIFYING` after each SCEP request, and the server accepts it at `/scep/notify`: for a success it records the certificate (serial, host, provisioner, validity, a SHA-256 of its public key, and the SCEP transaction ID) in the store; for a failure it only logs the error code and description. List it with `dtw issued list`.
+
+```json
+"options": { "webhooks": [
+  { "name": "device-trust-challenge", "kind": "SCEPCHALLENGE", "url": "https://.../scep/challenge", "certType": "X509" },
+  { "name": "device-trust-notify",    "kind": "NOTIFYING",     "url": "https://.../scep/notify?provisioner=device-trust-scep", "certType": "X509" }
+] }
+```
+
+step-ca does not say which provisioner a SCEP notification belongs to, so put it in the URL as `?provisioner=<name>`; the ledger records it from there.
+
+step-ca ignores a notification that fails (it is "not critical", per its source), so the ledger is best effort: treat a missing entry as a prompt to look at the CA's own logs, not as proof that nothing was issued. The Terraform in this repo does not add the notify webhook yet.
+
+### Validating a certificate (the stand-in for revocation)
+
+A step-ca that is its own CA has no OCSP and its CRL needs a database, so a stolen or retired device certificate would stay valid until it expires. Short lifetimes limit that; `/validate` closes most of the rest for a relying party that can make one extra call. It is optional and **off unless you give the server a token**.
+
+The gateway has already checked the certificate's signature, chain and dates, so it only sends the serial number; the webhook answers from what it already knows. A certificate is allowed only if all of these hold:
+
+- it is in the issuance ledger (so this server saw step-ca issue it; a certificate whose notification was lost is refused until the device renews, so a lost notification fails closed);
+- it has not expired;
+- its host is still on the allowlist, so removing a host revokes its certificate at once, not at its expiry;
+- the host still has an enrolled key and it is the key in the certificate. Re-enrolling a host with a new key therefore revokes every certificate for its old key, and `dtw pins clear HOST` revokes them all.
+
+```
+GET /validate
+Authorization: Bearer <token>
+X-Client-Serial: <the certificate's serial number, hex>
+```
+
+| Answer | Meaning |
+| --- | --- |
+| `200`, with `X-Device-Host` | allowed |
+| `403`, with `X-Dtw-Reason` | refused (the reason is for the gateway's log) |
+| `401` | the token is missing or wrong |
+| `400` | no usable serial: only hex, at most 64 characters, taken from the header and nowhere else |
+| `500` | the database or allowlist could not be read; the gateway should fail closed |
+
+Upper or lower case and zero padding do not matter, so nginx's `$ssl_client_serial` can be passed as it is. With nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    ssl_client_certificate /etc/nginx/device-ca.pem;   # root and intermediate
+    ssl_verify_client on;
+
+    location = /_validate {
+        internal;
+        proxy_pass https://webhook.internal:8081/validate;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Authorization "Bearer <token, from an include file that is not in version control>";
+        proxy_set_header X-Client-Serial $ssl_client_serial;
+    }
+    location / {
+        auth_request /_validate;                        # 2xx lets the request through; 401 and 403 refuse it
+        auth_request_set $device_host $upstream_http_x_device_host;
+        proxy_set_header X-Device-Host $device_host;    # the application can trust this one
+        proxy_pass http://app;
+    }
+}
+```
+
+Do not put `return 200 ...` in the protected location while testing: `return` runs before the phase where `auth_request` runs, so it answers without asking. The webhook's own certificate is the one `scripts/pki.sh` issues with the SAN `localhost`; a gateway that calls it by another name needs a certificate for that name, or `proxy_ssl_verify off` on a private network.
+
+What this is and is not. It is a way to end a device's access within one request, without a CRL. It is not revocation: a relying party that does not call it (or a gateway that fails open when the call fails) still accepts the certificate until it expires. The webhook that answers must be reachable from the gateway, and in `aws-lite` and `gcp-lite` it listens on loopback inside the task or instance and nginx does not forward `/validate`, so it is not reachable from outside there; exposing it is a separate decision, because the webhook then needs a network path from the gateway and the token becomes the only thing in front of it.
 
 ### How the webhook authenticates step-ca
 
@@ -235,6 +318,8 @@ What the tests taught me:
 - **The same phrase with the same key is accepted again.** The SCEP transaction ID is derived from the key, so a repeat of an already-allowed request is treated as a retry. A device that still holds its pinned key can ask again and gets a new certificate for that key, which gives an attacker nothing. A *new* key with an already-used phrase is refused, which is what a stolen phrase looks like.
 - **`csr.pem` and `self.pem`** (see "The install scripts") made repeated runs fail or silently replay an old phrase until the scripts cleared them (they do now).
 - **A failed first enrollment left its new key behind**; the scripts now remove it.
+
+`/validate` has its own tests (token handling, every refusal reason, serial parsing, store and allowlist failures, and that logs hold no token), each rule was checked by breaking it and watching a test fail, the new store method passes the shared suite on SQLite and DynamoDB Local, and it was run behind a real nginx with `ssl_verify_client` and `auth_request` in front of the real server: a pinned, ledgered certificate got 200 with the host passed on, a CA-signed certificate the webhook never saw got 403, removing the host from the allowlist and clearing its pin each got 403, and restoring the host got 200 again. Not yet run: the new store method on real Firestore, and `/validate` on a real cloud deployment (it is not exposed there; see above).
 
 Not run: the macOS keychain commands on a real Mac (`security import -x`, `delete-certificate`, `add-trusted-cert`, and the new key deletion after the mTLS test; the container used stand-ins for them), the macOS behaviour that old private keys stay in the keychain after a Delete-mode renewal, and a deployment with `enable_webhook = false` (the rendered configuration is checked, the old path is unchanged).
 
@@ -274,6 +359,20 @@ This limits exposure; it is **not device attestation**. For enrollment, the host
 cd webhook
 go test ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o device-trust-webhook .
+```
+
+The Firestore and DynamoDB tests need a service to talk to, so they run only when asked; SQLite always runs:
+
+```bash
+# Firestore: a real native-mode database (the test creates its own collections and removes them)
+DTW_TEST_FIRESTORE_PROJECT=my-project DTW_TEST_FIRESTORE_DATABASE=my-test-db go test ./internal/store/
+
+# DynamoDB: DynamoDB Local (creates and deletes its own tables)
+docker run -d --rm -p 8000:8000 amazon/dynamodb-local
+DTW_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 go test ./internal/store/
+
+# or real DynamoDB in a region (creates and deletes its own tables)
+DTW_TEST_DYNAMODB_REGION=us-east-2 go test ./internal/store/
 ```
 
 The tests generate every secret, the device identity and a request in step-ca's layout (around a freshly made CSR) when they start, so nothing secret-shaped or captured from a real machine is checked in. The layout itself is exercised against a real step-ca in the deployment tests.

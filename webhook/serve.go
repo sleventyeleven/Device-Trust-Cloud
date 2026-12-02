@@ -32,6 +32,7 @@ func cmdServe(args []string, e env) error {
 	insecure := fs.Bool("insecure-http", false, "serve plain HTTP. step-ca only calls https webhook URLs, so this is for local testing")
 	noSecret := fs.Bool("no-signing-secret", false, "accept step-ca's empty-key signature. A step-ca configured through a static ca.json cannot hold a webhook signing secret and signs with an empty key; keep the server on a private interface")
 	secretFile := fs.String("signing-secrets-file", "", "file holding the webhook signing secrets, instead of $DTW_SIGNING_SECRETS")
+	validateFile := fs.String("validate-token-file", "", "turn on GET /validate for a gateway's auth_request, protected by the bearer token in this file, instead of $DTW_VALIDATE_TOKEN. Off unless a token is given")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
@@ -62,6 +63,14 @@ func cmdServe(args []string, e env) error {
 		return usageErr(e, "the webhook signing secret(s) are required: set DTW_SIGNING_SECRETS or -signing-secrets-file (or -no-signing-secret for a static ca.json)")
 	}
 
+	validateToken, err := readSecret(e, *validateFile, "DTW_VALIDATE_TOKEN")
+	if err != nil {
+		return err
+	}
+	if *validateFile != "" && validateToken == "" {
+		return usageErr(e, "-validate-token-file is empty")
+	}
+
 	list, err := allowlist.Load(*devices)
 	if err != nil {
 		return err
@@ -80,6 +89,7 @@ func cmdServe(args []string, e env) error {
 		AllowEmptySecret:  *noSecret,
 		EnrollProvisioner: *enrollProv,
 		RenewProvisioner:  *renewProv,
+		ValidateToken:     validateToken,
 		Logger:            logger,
 	})
 	if err != nil {
@@ -101,7 +111,8 @@ func cmdServe(args []string, e env) error {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: kp.GetCertificate}
 	}
 	logger.Info("listening", "addr", *listen, "tls", useTLS, "path", server.ChallengePath, "devices", list.Len(),
-		"enroll-provisioner", *enrollProv, "renew-provisioner", *renewProv, "unsigned-ok", *noSecret)
+		"enroll-provisioner", *enrollProv, "renew-provisioner", *renewProv, "unsigned-ok", *noSecret,
+		"validate", validateToken != "")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -50,6 +50,16 @@ func randID(prefix string) string {
 	return prefix + strings.ToUpper(hex.EncodeToString(b))
 }
 
+// Token returns a random bearer token for the /validate endpoint, in the form
+// `openssl rand -hex 32` makes: 64 hex characters.
+func Token() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
 // Signing returns a random webhook signing secret in the form step-ca prints
 // them: base64 of 32 random bytes.
 func Signing() string {
