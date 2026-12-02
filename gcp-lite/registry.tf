@@ -5,6 +5,13 @@ resource "google_artifact_registry_repository" "this" {
   description   = "step-ca, nginx and webhook images for ${var.name}"
   labels        = var.labels
 
+  # push-images.sh pushes a content-derived tag per image and the service runs
+  # the images by digest, so no tag is ever reused. Tagged images are kept (a
+  # few cents a month); the policy below removes only untagged ones.
+  docker_config {
+    immutable_tags = var.registry_immutable_tags
+  }
+
   cleanup_policy_dry_run = false
   cleanup_policies {
     id     = "expire-untagged"

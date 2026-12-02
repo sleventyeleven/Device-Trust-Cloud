@@ -199,19 +199,19 @@ variable "cpu_architecture" {
 }
 
 variable "stepca_image" {
-  description = "step-ca image. Empty uses the ECR repository created here, tag \"stepca\" (scripts/push-images.sh mirrors the pinned upstream image there)"
+  description = "step-ca image, as repository@sha256:digest or repository:tag. scripts/push-images.sh writes it to images.auto.tfvars. Empty falls back to the tag \"stepca\" in the ECR repository created here, which only a MUTABLE repository allows you to maintain"
   type        = string
   default     = ""
 }
 
 variable "nginx_image" {
-  description = "nginx image that fronts step-ca. Empty uses the ECR repository, tag \"nginx\""
+  description = "nginx image that fronts step-ca (see stepca_image). Empty falls back to the tag \"nginx\" in the ECR repository (MUTABLE only)"
   type        = string
   default     = ""
 }
 
 variable "webhook_image" {
-  description = "device-trust-webhook image. Empty uses the ECR repository, tag \"webhook\""
+  description = "device-trust-webhook image (see stepca_image). Empty falls back to the tag \"webhook\" in the ECR repository (MUTABLE only)"
   type        = string
   default     = ""
 }
@@ -251,13 +251,57 @@ variable "cert_lifetime" {
 }
 
 variable "state_point_in_time_recovery" {
-  description = "Enable point-in-time recovery on the DynamoDB table (about $0.20/GB-month; the table holds phrases, pins and the ledger and is tiny)"
+  description = "Enable point-in-time recovery on the DynamoDB table (about $0.20/GB-month, so cents: the table holds phrases, pins and the ledger and is tiny). On by default because the pins are the only record of which key each device enrolled with: without a restore point, losing the table makes every device enroll again"
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "state_deletion_protection" {
   description = "Protect the DynamoDB table from deletion. Turn on for production"
   type        = bool
   default     = false
+}
+
+# ---------------------------------------------------------------------------
+# Images
+# ---------------------------------------------------------------------------
+
+variable "ecr_tag_mutability" {
+  description = <<-EOT
+    IMMUTABLE (default) or MUTABLE. With IMMUTABLE a tag, once pushed, can never point at different bytes, and
+    scripts/push-images.sh writes the images' digests to images.auto.tfvars for the task definition to use, so
+    what runs is exactly what was pushed. MUTABLE lets you re-push a tag (the older flow: tags "stepca", "nginx"
+    and "webhook", and a forced deployment to pick them up); it is for a repository you already run that way.
+  EOT
+  type        = string
+  default     = "IMMUTABLE"
+
+  validation {
+    condition     = contains(["MUTABLE", "IMMUTABLE"], var.ecr_tag_mutability)
+    error_message = "ecr_tag_mutability must be MUTABLE or IMMUTABLE."
+  }
+}
+
+variable "ecr_keep_images" {
+  description = "How many tagged images of each component (step-ca, nginx, webhook) the repository keeps; older ones expire. A task keeps running the image it started with, but one that restarts after its image expired cannot start, so keep more than the number of versions you might roll back across"
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.ecr_keep_images >= 2
+    error_message = "ecr_keep_images must be at least 2: the running image and the one before it."
+  }
+}
+
+variable "task_egress_cidrs" {
+  description = <<-EOT
+    Where the task may open HTTPS (443) connections. The default is anywhere, because the task has no VPC
+    endpoints: KMS, Secrets Manager, Parameter Store, ECR, CloudWatch Logs and DynamoDB are reached at their
+    public addresses, which AWS does not publish as one range (only S3 and DynamoDB have managed prefix lists)
+    and which change. Each interface endpoint costs about $7 a month, which is more than this design saves
+    anywhere else. If you add VPC endpoints (and a gateway endpoint for S3, which ECR image layers need), narrow
+    this to the VPC's CIDR
+  EOT
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
 }

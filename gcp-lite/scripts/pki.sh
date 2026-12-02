@@ -27,7 +27,7 @@ cd "$(dirname "$0")/.."
 ROOT_LIFETIME=${ROOT_LIFETIME:-87600h}                    # 10 years
 INTERMEDIATE_LIFETIME=${INTERMEDIATE_LIFETIME:-26280h}    # 3 years
 LEAF_LIFETIME=${LEAF_LIFETIME:-8760h}                     # 1 year: decrypter and webhook
-TOOLS_IMAGE=dtw-lite-tools:1
+TOOLS_IMAGE=dtw-lite-tools:2
 
 die() { echo "error: $*" >&2; exit 1; }
 for tool in terraform gcloud docker; do command -v "$tool" >/dev/null || die "$tool is required"; done
@@ -174,7 +174,7 @@ MSG
   fi
 
   step certificate inspect intermediate.crt --short
-  docker run --rm -v "$(native "$WORK"):/work" -w /work "$TOOLS_IMAGE" \
+  docker run --rm --user "$(id -u):$(id -g)" -v "$(native "$WORK"):/work" -w /work "$TOOLS_IMAGE" \
     openssl verify -CAfile root.crt intermediate.crt >/dev/null || die "intermediate does not verify against the root"
 
   echo "Uploading to Secret Manager (project $PROJECT) ..."

@@ -36,8 +36,14 @@ telemetry for short-lived certificates, an issuance ledger and CloudTrail.
   certificate is either a public ACM certificate for your domain, or one issued by
   your intermediate and imported to ACM (`scripts/pki.sh alb-cert`); devices already
   trust your root before they call SCEP.
-- **State** is one on-demand DynamoDB table, behind the webhook's `Store` interface.
-  There is nothing to back up or patch.
+- **State** is one on-demand DynamoDB table, behind the webhook's `Store` interface,
+  with point-in-time recovery on (`state_point_in_time_recovery`). The pins in it are the
+  only record of which key each device enrolled with, so losing the table makes every
+  device enroll again. There is nothing to patch.
+- **Containers**: nothing runs as root except a short-lived init container that writes the
+  configuration and hands each file to the user that reads it. step-ca, the webhook and
+  nginx run as their own non-root users, each with a read-only root filesystem and no
+  Linux capabilities (step-ca keeps one, see "Hardening and supply chain").
 
 ## Cost (estimates)
 
@@ -48,6 +54,7 @@ telemetry for short-lived certificates, an issuance ledger and CloudTrail.
 | Public IPv4 addresses (two for the ALB, one for the task) | about $11 |
 | KMS: two keys | $2 |
 | Secrets Manager (one secret), DynamoDB, ECR, logs, Parameter Store | under $2 |
+| DynamoDB point-in-time recovery (on by default; about $0.20 per GB-month) | cents: the table is kilobytes |
 | Signing requests (about $0.03 per 10,000) | cents |
 
 About **$35 to $45**. Compare two Private CA subordinates at $800 plus per-certificate
@@ -74,7 +81,8 @@ scripts/pki.sh init
 #    Distribute pki-out/root.crt to devices through your MDM (the install scripts do
 #    this). Then set root_key_enabled = false in terraform.tfvars and apply.
 
-# 3. Images: mirrors step-ca, builds nginx and the webhook, pushes to ECR
+# 3. Images: mirrors step-ca (by digest), builds nginx and the webhook, pushes all three
+#    to ECR under content-derived tags, and writes images.auto.tfvars with their digests
 scripts/push-images.sh
 
 # 4. The load balancer certificate (or set alb_certificate_arn to a public ACM cert)
@@ -106,7 +114,7 @@ credentials and the database from the environment:
 ```bash
 export AWS_PROFILE=<profile>
 eval "$(aws configure export-credentials --format env)"
-IMG=$(terraform output -raw ecr_repository_url):webhook
+IMG=$(terraform output -raw webhook_image)
 dtw() { docker run --rm -i -v "$PWD:/w" -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
         -e AWS_SESSION_TOKEN -e AWS_REGION=us-east-1 \
         -e DTW_DB="$(terraform output -raw webhook_db)" "$IMG" "$@"; }
@@ -128,7 +136,8 @@ outside (only `/scep/*` is forwarded; the load balancer checks it inside).
 | Task | How |
 | --- | --- |
 | Add or remove devices | edit `devices.csv`, `terraform apply` once. The service redeploys on the file's hash (the list is read when the task starts); the new task is serving in about 70 seconds and the old one is gone after about 2 minutes. Removing a host stops its renewals; its certificate ends at its expiry |
-| Roll the task (new image, new leaves) | `aws ecs update-service --cluster <name> --service <name> --force-new-deployment`. A mutable image tag needs this too |
+| New image (webhook change, a refreshed base image, a new step-ca) | `scripts/push-images.sh`, then `terraform apply`: the new digests in `images.auto.tfvars` change the task definition, and the service replaces the task by itself |
+| Roll the task without a new image (new leaves, a changed task role) | `aws ecs update-service --cluster <name> --service <name> --force-new-deployment` |
 | Change the task role's permissions | IAM can take a few minutes to take effect for a running task (one change took over two minutes), so replace the task as above to get it at once |
 | Load balancer certificate | expires after 6 months. Run `scripts/pki.sh alb-cert` again: it re-imports in place, the ARN and listener do not change (if your policy refuses the re-import, see "What is and is not verified"). Calendar it; this is the one certificate nothing renews for you |
 | SCEP decrypter and webhook certificates | expire after 1 year. `scripts/pki.sh renew-leaves`, then replace the task |
@@ -159,8 +168,88 @@ use the platform SCEP client or `--ssl-no-revoke`.
 `task_cpu` and `task_memory` (256 and 512; raise them if the task is OOM-killed),
 `cpu_architecture` (ARM64 is cheaper; tested, see below), `alb_deregistration_delay`
 (30 s; the AWS default of 300 s makes every deployment take about three minutes),
-`alb_deletion_protection` and `state_deletion_protection` (turn on for production).
+`alb_deletion_protection` and `state_deletion_protection` (turn on for production),
+`state_point_in_time_recovery` (on), `ecr_tag_mutability` (`IMMUTABLE`) and `ecr_keep_images`,
+`task_egress_cidrs` (see below).
 All of them are documented in `variables.tf`.
+
+## Hardening and supply chain
+
+**Containers.** The task definition runs each container as a fixed non-root user, with a read-only root
+filesystem and its Linux capabilities dropped:
+
+| Container | User | Writable | Capabilities kept |
+| --- | --- | --- | --- |
+| `init` (writes the configuration, exits) | root | `/cfg` (and chowns it) | `CHOWN` only |
+| `stepca` | 1000 (`step`) | nothing (`/cfg` is mounted read-only) | `NET_BIND_SERVICE` |
+| `webhook` | 65532 (`nonroot`) | nothing (`/cfg` read-only; state is in DynamoDB) | none |
+| `nginx` | 101 (`nginx`) | `/tmp` (a volume init has handed to it) | none |
+
+`init` writes the files under `umask 077` and then gives each to the one container that reads it: `ca.json`
+(which holds the SCEP decrypter key) and the certificates to step-ca, the webhook's TLS key and the device list
+to the webhook, so neither can read the other's. Two things did not work as first written, and are the reason
+for the table: step-ca's binary in the upstream image carries a file capability (`NET_BIND_SERVICE`), and a
+process whose bounding set lacks it cannot start at all (`exec ... operation not permitted`), so step-ca keeps
+that one although it listens on port 9000; and nginx's stock image needs root for its pid file, its cache
+directories and port 80, so `images/nginx` is rebuilt to run unprivileged on 8080 with everything under `/tmp`.
+Fargate cannot add a capability back (only `SYS_PTRACE`), so a container that keeps one lists the other
+thirteen of Docker's default set in `drop`. Not set: `noNewPrivileges` (ECS has no field for it on Fargate).
+
+**Images.** `push-images.sh` copies step-ca by digest (the digest of `smallstep/step-ca:0.30.2`, checked with
+cosign) and pushes nginx and the webhook under tags derived from their content. The ECR repository's tags are
+**immutable** (`ecr_tag_mutability`), and the task definition names images by `repository@sha256:digest`, from
+`images.auto.tfvars`, so a re-push or a retag cannot change what a restarted task runs. The base images in
+`../images/*/Dockerfile` are pinned by digest; `../images/pin-base-images.sh` refreshes them and
+`../images/README.md` says how each pin was checked. ECR scans on push and keeps the newest
+`ecr_keep_images` (10) images of each component.
+
+*Upgrading a deployment from the earlier flow* (mutable tags `stepca`, `nginx`, `webhook`): run
+`scripts/push-images.sh` **before** the next `terraform apply`. The apply makes the repository immutable, which
+leaves the old tags in place but stops anything re-pushing them, and the service refuses to plan without the image
+digests (a precondition says so). Or set `ecr_tag_mutability = "MUTABLE"` to keep the old behaviour; the script
+still writes the digests, which the task then uses. The same apply turns point-in-time recovery on.
+
+**The tools image** (`../images/tools`, used by `scripts/pki.sh`) runs on your machine with your AWS
+credentials in its environment. It is built from a digest-pinned base, installs the Smallstep CLI and
+`step-kms-plugin` from release archives checked against SHA-256 values written in the Dockerfile (the CLI's
+`checksums.txt` is signed with sigstore and the values were verified; the plugin's release publishes no
+signature), and runs as your own uid. What remains: the plugin's hash is only as trustworthy as GitHub's release
+assets were when it was recorded; the Debian packages it installs are whatever `bookworm` holds on the build
+day; and anything running on your machine with your credentials can already use them. Run the ceremony on a
+machine you trust, with short-lived credentials (SSO or an assumed role) rather than a long-lived key.
+
+**Task egress.** The task's security group allows TCP 443 outbound to anywhere (`task_egress_cidrs`). It cannot
+be narrower than that cheaply: the task reaches KMS, Secrets Manager, Parameter Store, ECR, CloudWatch Logs and
+DynamoDB at their public addresses (it has no NAT gateway or VPC endpoints), AWS publishes no range for most of
+them, and each interface endpoint costs about $7 a month. Inbound is still only the load balancer on 8080. If
+you add endpoints, set `task_egress_cidrs` to your VPC's range.
+
+**nginx logs.** Its access log has the method, path, status, size, `X-Forwarded-For` and time, and no query
+string: a GET `PKIOperation` carries the whole encrypted request, challenge included, in `?message=`. nginx's
+error log still names the full request line when it cannot reach step-ca, and has no setting to shorten it;
+`scepclient` sends that request as a POST, so its URL holds nothing. Treat the log group as sensitive anyway
+(`log_retention_days`, and who can read it).
+
+## After the ceremony: who can still sign
+
+The root and intermediate keys use the **default KMS key policy**, which hands control of the key to the account's
+IAM policies. In practice any identity in the account whose IAM policy allows `kms:Sign` on the key (an
+administrator, `kms:*`, an overly broad role) can sign with it, not only the task role. For the intermediate that
+means a certificate for any name under your root, and the task role's narrow policy is the intended path, not the
+only one. This root has no `ceremony_members` list: the ceremony runs under your own credentials, so there is
+nothing to remove afterwards except what you granted yourself outside Terraform.
+
+After `scripts/pki.sh init` has signed the intermediate:
+
+- set `root_key_enabled = false` and apply (the README's step 2). A disabled key cannot sign, but anyone with
+  `kms:EnableKey` can enable it again;
+- keep `kms:Sign` and `kms:*` on these two key ARNs out of broad roles, and alert on CloudTrail `Sign` events whose
+  principal is not the task role (the table above has the CloudTrail pointer);
+- the keys have **no `prevent_destroy`**: Terraform cannot make that optional, and it would break the
+  `terraform destroy` teardown below. A destroy schedules deletion after `kms_deletion_window_days` (30 by
+  default), and `aws kms cancel-key-deletion` undoes it in that time. For a deployment you keep, turn on
+  `alb_deletion_protection` and `state_deletion_protection`, and use an SCP or a permissions boundary to stop
+  `kms:ScheduleKeyDeletion` on these keys.
 
 ## Teardown
 
@@ -180,7 +269,7 @@ aws acm delete-certificate --certificate-arn <alb_certificate_arn from pki.auto.
 
 (`aws acm list-certificates` hides RSA-3072 certificates unless you add
 `--includes keyTypes=RSA_3072`.) Then delete the generated local files: `pki-out/`,
-`pki.auto.tfvars` and your `devices.csv`.
+`pki.auto.tfvars`, `images.auto.tfvars` and your `devices.csv`.
 
 ## What is and is not verified
 
@@ -243,3 +332,13 @@ stored in Parameter Store keeps its trailing newline and step-ca rejects a blank
 after the END marker (the init script now normalizes every value); the webhook needs
 `dynamodb:Scan` as well as the item actions (it pages with a Scan, which a search for
 the call name misses).
+
+Hardening added after those runs (2026-12-02), **tested locally, not on AWS**: the real images, the init script
+taken from `ecs.tf` and its capability lists, run the way the task does (one network namespace, a shared volume,
+read-only root filesystems, the same users and capabilities), with a test CA whose intermediate key is a file
+instead of KMS and a SQLite store instead of DynamoDB. step-ca, the webhook and nginx each ran as their
+non-root user, a device enrolled through nginx, and the webhook's ledger recorded it. Not run: Fargate (its
+handling of `readonlyRootFilesystem`, of `drop` lists without `ALL`, and of ownership on the empty `cfg` and
+`tmp` volumes), real KMS and DynamoDB calls from the non-root containers, the immutable-tag push against ECR
+(the script was run against a local registry), and `terraform apply` of any of it. The first deploy of this
+version is the test of those.

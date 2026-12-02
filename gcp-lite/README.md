@@ -39,8 +39,13 @@ certificates, an issuance ledger and Cloud Audit Logs.
   certificate aws-lite has to manage). Devices still need your **root** certificate, as
   they do for the certificates this CA issues. No load balancer is involved.
 - **State** is one Firestore (native mode) database behind the webhook's `Store`
-  interface. Nothing to back up or patch.
+  interface. Nothing to patch. The pins in it are the only record of which key each device enrolled with, so
+  consider Firestore's own backups or point-in-time recovery for a deployment you keep: losing the database
+  makes every device enroll again.
 - **No key file anywhere.** The service runs as its own service account.
+- **Containers run as non-root users**, taken from their images (Cloud Run has no user, read-only-root or
+  capability setting): step-ca as its `step` user, the webhook as distroless `nonroot`, nginx as `nginx` on 8080.
+  See "Hardening and supply chain".
 
 ## Cost (estimates)
 
@@ -79,7 +84,8 @@ scripts/pki.sh init
 #    this). Then set root_key_enabled = false and empty ceremony_members, and apply.
 #    A disabled key version can keep signing for about a minute: see "What you give up".
 
-# 3. Images: mirrors step-ca, builds nginx and the webhook, pushes to Artifact Registry
+# 3. Images: mirrors step-ca (by digest), builds nginx and the webhook, pushes all three to
+#    Artifact Registry under content-derived tags, and writes images.auto.tfvars with their digests
 scripts/push-images.sh
 
 # 4. The service. Put hostname,serial lines in devices.csv first
@@ -104,7 +110,7 @@ The `dtw` admin commands (`webhook/README.md`) are in the webhook image that
 with your application default credentials:
 
 ```bash
-IMG=$(terraform output -raw artifact_registry)/webhook:latest
+IMG=$(terraform output -raw webhook_image)
 ADC=~/.config/gcloud/application_default_credentials.json   # on Windows: %APPDATA%\gcloud\...
 dtw() { docker run --rm -i -v "$PWD:/w" -v "$ADC:/adc.json:ro" -e GOOGLE_APPLICATION_CREDENTIALS=/adc.json \
         -e DTW_DB="$(terraform output -raw webhook_db)" "$IMG" "$@"; }
@@ -182,7 +188,8 @@ is refused.
 | Task | How |
 | --- | --- |
 | Add or remove devices | edit `devices.csv`, `terraform apply` once. The service gets a new revision when the file's hash changes (the list is read when an instance starts). Removing a host stops its renewals; its certificate ends at its expiry |
-| Roll the service (new image, new leaves) | change `roll` in `terraform.tfvars` to any new value and apply. Cloud Run reads image tags and `latest` secret versions only when a revision starts |
+| New image (webhook change, a refreshed base image, a new step-ca) | `scripts/push-images.sh`, then `terraform apply`: the new digests in `images.auto.tfvars` change the revision template, so Cloud Run starts a new revision by itself |
+| Roll the service without a new image (new leaves) | change `roll` in `terraform.tfvars` to any new value and apply. Cloud Run reads `latest` secret versions only when a revision starts |
 | SCEP decrypter and webhook certificates | expire after 1 year. `scripts/pki.sh renew-leaves`, then roll |
 | Intermediate | valid 3 years. Re-enable the root key, add yourself to `ceremony_members`, sign a new one, disable it again; or sign externally |
 | Who signed what | with `enable_kms_audit_logs`, Cloud Audit Logs has one `AsymmetricSign` entry per issuance naming the runtime service account and the key (entries appeared within about two minutes, and each issuance matched the ledger to the second). The runtime also signs once or twice when an instance starts, so the log has a few more entries than the ledger has rows. The webhook's ledger (`dtw issued list`) records each issuance with host, serial and provisioner |
@@ -211,8 +218,73 @@ scripts use the platform SCEP client or `--ssl-no-revoke`.
 
 `kms_key_ring_name`, `kms_protection_level` (`HSM` or `SOFTWARE`), `kms_destroy_scheduled_duration`,
 `root_mode`, `cert_lifetime`, `min_instances`, `max_instances`, `public_access`,
-`ceremony_members`, `roll`, `firestore_delete_protection`, `deletion_protection`. All of them
+`ceremony_members`, `roll`, `registry_immutable_tags` (on), `firestore_delete_protection`, `deletion_protection`. All of them
 are documented in `variables.tf`.
+
+## Hardening and supply chain
+
+**Containers.** Cloud Run offers no user, read-only-root or capability setting for a container
+(`google_cloud_run_v2_service` has none), so Terraform cannot set what aws-lite sets. What it can rely on is the
+user each image declares, and every image declares a non-root one:
+
+| Container | User | Where it writes |
+| --- | --- | --- |
+| `stepca` | 1000 (`step`, from the Smallstep image) | `/tmp/dtw`, which any user can write; its script writes the configuration there under `umask 077` |
+| `webhook` | 65532 (distroless `nonroot`) | nowhere; it reads the secret volumes, which Cloud Run mounts with mode 0444 by default (so a non-root reader should work; not yet tried on Cloud Run) |
+| `nginx` | 101 (`nginx`) | `/tmp` |
+
+The root filesystem stays writable (Cloud Run gives every container an in-memory layer) and the gVisor sandbox
+takes the place of dropped capabilities. If a deployment rejects a non-root container (for example a secret volume
+the webhook cannot read), the failure shows in the revision's startup logs, not as a silent root fallback.
+
+**Images.** `push-images.sh` copies step-ca by digest (the digest of `smallstep/step-ca:0.30.2`, checked with
+cosign) and pushes nginx and the webhook under tags derived from their content. The Artifact Registry
+repository's tags are **immutable** (`registry_immutable_tags`), and the service names images by
+`repository/image@sha256:digest`, from `images.auto.tfvars`, so a re-push cannot change what a new instance runs.
+The base images in `../images/*/Dockerfile` are pinned by digest; `../images/pin-base-images.sh` refreshes them and
+`../images/README.md` says how each pin was checked. Tagged images are kept (a few cents a month): delete old ones
+with `gcloud artifacts docker images delete`, keeping the three in `images.auto.tfvars`. An untagged image is
+removed after 7 days.
+
+*Upgrading a deployment from the earlier flow* (the tag `latest`, and `roll`): run `scripts/push-images.sh`
+**before** the next `terraform apply`; the service refuses to plan without the image digests (a precondition says
+so). Or set `registry_immutable_tags = false` to keep the old behaviour; the script still writes the digests, which
+the service then uses.
+
+**The tools image** (`../images/tools`, used by `scripts/pki.sh`) runs on your machine with your application
+default credentials mounted into it. It is built from a digest-pinned base, installs the Smallstep CLI and
+`step-kms-plugin` from release archives checked against SHA-256 values written in the Dockerfile (the CLI's
+`checksums.txt` is signed with sigstore and the values were verified; the plugin's release publishes no
+signature), and runs as your own uid. What remains: the plugin's hash is only as trustworthy as GitHub's release
+assets were when it was recorded; the Debian packages it installs are whatever `bookworm` holds on the build day;
+and anything running on your machine with your credentials can already use them. Run the ceremony on a machine
+you trust, and prefer an impersonated, short-lived identity to your own owner credentials.
+
+**nginx logs.** Its access log has the method, path, status, size, `X-Forwarded-For` and time, and no query
+string: a GET `PKIOperation` carries the whole encrypted request, challenge included, in `?message=`. nginx's
+error log still names the full request line when it cannot reach step-ca, and has no setting to shorten it;
+`scepclient` sends that request as a POST, so its URL holds nothing. Treat the logs as sensitive anyway.
+
+## After the ceremony: who can still sign
+
+`ceremony_members` hold `roles/cloudkms.signerVerifier` on the **intermediate** key (and on the root key when
+`root_mode = "kms"`) for as long as they are listed. That role is the same power the runtime has: a certificate for
+any name under your root. Setting `root_key_enabled = false` disables the root key *version* but leaves the
+grant. So, once `scripts/pki.sh init` has finished:
+
+1. set `ceremony_members = []` and `root_key_enabled = false` in `terraform.tfvars` and apply (the step-2 comment
+   above says the same). Removal is an IAM change only; it does not touch the keys, the service or the teardown
+   commands below. Add yourself back only for the next ceremony (a new intermediate, in about 3 years);
+2. know what the defaults allow. A Cloud KMS key has no policy of its own: access is whatever IAM grants on the key,
+   its key ring, the project and the organisation. Project Owner and Editor do not include signing, but anyone who
+   can change IAM on the key or above it (`resourcemanager.projects.setIamPolicy`, `cloudkms.admin`) can grant
+   themselves `signerVerifier`, and a grant made at the project or organisation level covers these keys. Treat
+   those identities as able to sign;
+3. keep `enable_kms_audit_logs` on (the default) and alert on `AsymmetricSign` by anyone other than the runtime
+   service account, and on `SetIamPolicy` for the key ring;
+4. the keys have **no `prevent_destroy`**: Terraform cannot make that optional, and it would break the
+   `terraform destroy` below. Cloud KMS never deletes a key or key ring, and a destroyed version stays recoverable
+   for `kms_destroy_scheduled_duration` (30 days by default; it can only be set when the key is created).
 
 ## Teardown
 
@@ -240,7 +312,7 @@ gcloud projects get-iam-policy <project> --format=json > policy.json
 gcloud projects set-iam-policy <project> policy.json
 ```
 
-Then delete the generated local files: `pki-out/` and your `devices.csv`. Remember that the
+Then delete the generated local files: `pki-out/`, `images.auto.tfvars` and your `devices.csv`. Remember that the
 key ring name is now used up.
 
 ## What is and is not verified
@@ -304,3 +376,12 @@ Not proven: a custom domain, the `allUsers` binding under an organisation policy
 at fleet volume, calls made as the runtime account against the root key or another database (impersonating it
 needs a role nobody granted, and granting one was refused during the test), and the install scripts against this
 endpoint.
+
+Hardening added after those runs (2026-12-02), **tested locally, not on Google Cloud**: the real images, with
+step-ca running the `stepca_script` taken from `run.tf` and the webhook reading root-owned, mode-0444 secret-style
+files, all in one network namespace, with a test CA whose intermediate key is a file instead of Cloud KMS and a
+SQLite store instead of Firestore. step-ca, the webhook and nginx each ran as their image's non-root user, a device
+enrolled through nginx, and the webhook's ledger recorded it. Not run: Cloud Run itself (its handling of the image
+user, of the secret volume's ownership and mode, and of `/tmp` for a non-root user), real Cloud KMS and Firestore
+calls from the non-root containers, the immutable-tag push against Artifact Registry (the script was run against a
+local registry), and `terraform apply` of any of it. The first deploy of this version is the test of those.

@@ -1,7 +1,7 @@
 # One Fargate task, four containers, sharing localhost:
 #
-#   init     writes the certificates, keys, device list and ca.json to a shared
-#            volume, then exits
+#   init     (root, CHOWN only) writes the certificates, keys, device list and ca.json to a shared
+#            volume, gives each file to the non-root container that reads it, then exits
 #   stepca   the CA. Signs with the intermediate key in KMS; no database
 #   webhook  per-device challenges, single-use phrases, issuance ledger
 #   nginx    the only container with a port the load balancer can reach; passes
@@ -35,8 +35,46 @@ locals {
     conf=$${conf//${module.stepca_config.decrypter_cert_placeholder}/$dc}
     conf=$${conf//${module.stepca_config.decrypter_key_placeholder}/$dk}
     clean "$conf" > ${local.config_dir}/ca.json
+    # Each file is readable only by the container that needs it: step-ca (which
+    # holds the decrypter key, inside ca.json) and the webhook (its TLS key and
+    # the device list) run as different users, neither of them root. chmod
+    # first: after the chown this process no longer owns the files.
+    cd ${local.config_dir}
+    chmod 400 root.crt intermediate.crt ca.json webhook-chain.crt webhook.key devices.csv
+    chown ${local.stepca_uid}:${local.stepca_uid} root.crt intermediate.crt ca.json
+    chown ${local.webhook_uid}:${local.webhook_uid} webhook-chain.crt webhook.key devices.csv
+    # nginx's scratch space (see the "tmp" volume): a new volume belongs to root.
+    chmod 700 ${local.nginx_tmp_init_dir}
+    chown ${local.nginx_uid}:${local.nginx_uid} ${local.nginx_tmp_init_dir}
     echo "configuration written"
   EOT
+
+  # The users the containers run as, none of them root. step-ca and nginx
+  # take them from their images (the "step" user of the Smallstep image and the
+  # "nginx" user of the nginx image); the webhook image is distroless "nonroot".
+  stepca_uid  = 1000
+  webhook_uid = 65532
+  nginx_uid   = 101
+
+  # Where the init container sees the volume nginx mounts at /tmp.
+  nginx_tmp_init_dir = "/nginx-tmp"
+
+  # Linux capabilities. Fargate can only drop capabilities from Docker's
+  # default set (it cannot add one back, apart from SYS_PTRACE), so a container
+  # that keeps one drops the other thirteen. Everything drops all of them except:
+  #   init     CHOWN, to hand the files it writes to the users that read them
+  #   stepca   NET_BIND_SERVICE: the binary in the Smallstep image carries it as
+  #            a file capability, and a process whose bounding set lacks it
+  #            cannot exec the file at all ("operation not permitted"). step-ca
+  #            listens on 9000, so it never uses it. Tested: with "ALL" dropped
+  #            it does not start
+  default_capabilities = [
+    "AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
+    "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT",
+  ]
+  drop_all_capabilities = { capabilities = { drop = ["ALL"] } }
+  init_capabilities     = { capabilities = { drop = [for c in local.default_capabilities : c if c != "CHOWN"] } }
+  stepca_capabilities   = { capabilities = { drop = [for c in local.default_capabilities : c if c != "NET_BIND_SERVICE"] } }
 
   log_options = {
     "awslogs-group"  = aws_cloudwatch_log_group.this.name
@@ -45,12 +83,17 @@ locals {
 
   container_definitions = [
     {
-      name       = "init"
-      image      = local.stepca_image
-      essential  = false
-      user       = "0"
-      entryPoint = ["bash", "-c"]
-      command    = [local.init_script]
+      name      = "init"
+      image     = local.stepca_image
+      essential = false
+      # The one container that runs as root: it has to give the files it writes
+      # to the users that read them. It has no network use, a read-only root
+      # filesystem and one capability (CHOWN), and it exits before the others start.
+      user                   = "0"
+      readonlyRootFilesystem = true
+      linuxParameters        = local.init_capabilities
+      entryPoint             = ["bash", "-c"]
+      command                = [local.init_script]
       environment = [
         { name = "CA_JSON", value = local.ca_json },
       ]
@@ -63,28 +106,39 @@ locals {
         { name = "WEBHOOK_KEY", valueFrom = "${local.param_arn}/webhook-key" },
         { name = "DEVICES", valueFrom = aws_secretsmanager_secret.devices.arn },
       ]
-      mountPoints      = [{ sourceVolume = "cfg", containerPath = local.config_dir }]
+      mountPoints = [
+        { sourceVolume = "cfg", containerPath = local.config_dir },
+        { sourceVolume = "tmp", containerPath = local.nginx_tmp_init_dir },
+      ]
       logConfiguration = { logDriver = "awslogs", options = merge(local.log_options, { "awslogs-stream-prefix" = "init" }) }
     },
     {
-      name       = "stepca"
-      image      = local.stepca_image
-      essential  = true
-      user       = "0"
-      entryPoint = ["step-ca"]
+      name      = "stepca"
+      image     = local.stepca_image
+      essential = true
+      # Non-root, nothing writable, no capabilities but the one its binary needs
+      # to start (see stepca_capabilities): step-ca reads its files,
+      # keeps no database and logs to stdout. The key is in KMS.
+      user                   = tostring(local.stepca_uid)
+      readonlyRootFilesystem = true
+      linuxParameters        = local.stepca_capabilities
+      entryPoint             = ["step-ca"]
       # The password file is demanded by step-ca even though the key it would
       # unlock is in KMS and has no password.
       command          = ["${local.config_dir}/ca.json", "--password-file", "/dev/null"]
       environment      = [{ name = "AWS_REGION", value = var.region }]
       dependsOn        = [{ containerName = "init", condition = "SUCCESS" }]
-      mountPoints      = [{ sourceVolume = "cfg", containerPath = local.config_dir }]
+      mountPoints      = [{ sourceVolume = "cfg", containerPath = local.config_dir, readOnly = true }]
       logConfiguration = { logDriver = "awslogs", options = merge(local.log_options, { "awslogs-stream-prefix" = "stepca" }) }
     },
     {
       name      = "webhook"
       image     = local.webhook_image
       essential = true
-      user      = "0"
+      # Non-root, nothing writable, no capabilities: the state is in DynamoDB.
+      user                   = tostring(local.webhook_uid)
+      readonlyRootFilesystem = true
+      linuxParameters        = local.drop_all_capabilities
       command = [
         "serve",
         "-listen", "127.0.0.1:${local.webhook_port}",
@@ -103,16 +157,25 @@ locals {
         { name = "AWS_REGION", value = var.region },
       ]
       dependsOn        = [{ containerName = "init", condition = "SUCCESS" }]
-      mountPoints      = [{ sourceVolume = "cfg", containerPath = local.config_dir }]
+      mountPoints      = [{ sourceVolume = "cfg", containerPath = local.config_dir, readOnly = true }]
       logConfiguration = { logDriver = "awslogs", options = merge(local.log_options, { "awslogs-stream-prefix" = "webhook" }) }
     },
     {
-      name             = "nginx"
-      image            = local.nginx_image
-      essential        = true
-      portMappings     = [{ containerPort = local.nginx_port, protocol = "tcp" }]
-      environment      = [{ name = "DTW_SCEP_PROVISIONER", value = var.enroll_provisioner }]
-      dependsOn        = [{ containerName = "stepca", condition = "START" }]
+      name      = "nginx"
+      image     = local.nginx_image
+      essential = true
+      # Non-root (it binds 8080 only), no capabilities. Its only writable place
+      # is /tmp, a volume init has handed to it.
+      user                   = tostring(local.nginx_uid)
+      readonlyRootFilesystem = true
+      linuxParameters        = local.drop_all_capabilities
+      portMappings           = [{ containerPort = local.nginx_port, protocol = "tcp" }]
+      environment            = [{ name = "DTW_SCEP_PROVISIONER", value = var.enroll_provisioner }]
+      mountPoints            = [{ sourceVolume = "tmp", containerPath = "/tmp" }]
+      dependsOn = [
+        { containerName = "init", condition = "SUCCESS" },
+        { containerName = "stepca", condition = "START" },
+      ]
       logConfiguration = { logDriver = "awslogs", options = merge(local.log_options, { "awslogs-stream-prefix" = "nginx" }) }
     },
   ]
@@ -147,12 +210,22 @@ resource "aws_ecs_task_definition" "this" {
     name = "cfg"
   }
 
+  # nginx's /tmp (its configuration is rendered there at start, and its request
+  # buffers); everything else in the task has a read-only root filesystem.
+  volume {
+    name = "tmp"
+  }
+
   container_definitions = jsonencode(local.container_definitions)
 
   lifecycle {
     precondition {
       condition     = var.alb_certificate_arn != ""
       error_message = "service_enabled needs alb_certificate_arn: run scripts/pki.sh alb-cert (or pass a public ACM certificate)."
+    }
+    precondition {
+      condition     = var.ecr_tag_mutability == "MUTABLE" || (var.stepca_image != "" && var.nginx_image != "" && var.webhook_image != "")
+      error_message = "With ecr_tag_mutability = IMMUTABLE the task runs images by digest: run scripts/push-images.sh, which writes stepca_image, nginx_image and webhook_image to images.auto.tfvars (or set them yourself)."
     }
     precondition {
       condition     = var.devices_file != ""

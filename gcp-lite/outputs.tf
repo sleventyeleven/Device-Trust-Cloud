@@ -72,3 +72,8 @@ output "pki_root_common_name" {
 output "pki_intermediate_common_name" {
   value = var.intermediate_common_name
 }
+
+output "webhook_image" {
+  description = "The webhook image the service runs, by digest once scripts/push-images.sh has run. It also holds the dtw admin commands"
+  value       = local.webhook_image
+}

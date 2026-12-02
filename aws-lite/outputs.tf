@@ -93,3 +93,8 @@ output "pki_tags_cli" {
   description = "The tags in AWS CLI form, for the certificate scripts/pki.sh imports. Values must not contain spaces"
   value       = join(" ", [for k, v in var.tags : "Key=${k},Value=${v}"])
 }
+
+output "webhook_image" {
+  description = "The webhook image the task runs, by digest once scripts/push-images.sh has run. It also holds the dtw admin commands"
+  value       = local.webhook_image
+}

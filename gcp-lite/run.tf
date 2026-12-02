@@ -10,6 +10,18 @@
 # This is the shape verified in the GCP spike (docs/design-low-cost-pki.md).
 # Cloud Run has no init containers and secrets cannot be spliced into a mounted
 # file, so step-ca's own container does the assembly and then runs step-ca.
+#
+# Hardening, and what Cloud Run does not let Terraform set. A container here has
+# no user, read-only-root or capability setting (google_cloud_run_v2_service
+# offers none), so the user is whatever the image declares, and every image
+# declares a non-root one:
+#   stepca   the "step" user (uid 1000) of the Smallstep image; its configuration
+#            goes under /tmp, which any user can write
+#   webhook  distroless "nonroot" (65532), set by images/webhook/Dockerfile
+#   nginx    "nginx" (101), set by images/nginx/Dockerfile, which listens on 8080
+#            and writes only under /tmp
+# The root filesystem is an in-memory layer that is writable whatever the image
+# says, and the sandbox (gVisor) takes the place of dropped capabilities.
 
 locals {
   # step-ca needs the decrypter certificate and key inline in ca.json as base64.
@@ -202,6 +214,10 @@ resource "google_cloud_run_v2_service" "this" {
     # show as a change on every plan.
     ignore_changes = [scaling]
 
+    precondition {
+      condition     = !var.registry_immutable_tags || (var.stepca_image != "" && var.nginx_image != "" && var.webhook_image != "")
+      error_message = "With registry_immutable_tags the service runs images by digest: run scripts/push-images.sh, which writes stepca_image, nginx_image and webhook_image to images.auto.tfvars (or set them yourself)."
+    }
     precondition {
       condition     = var.devices_file != ""
       error_message = "service_enabled needs devices_file, the allowlist CSV the webhook enforces."

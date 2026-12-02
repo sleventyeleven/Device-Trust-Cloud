@@ -172,19 +172,19 @@ variable "grant_run_service_agent" {
 }
 
 variable "stepca_image" {
-  description = "step-ca image. Empty uses the Artifact Registry repository, image stepca:latest (scripts/push-images.sh puts it there)"
+  description = "step-ca image, as repository/stepca@sha256:digest or a tag. scripts/push-images.sh writes it to images.auto.tfvars. Empty falls back to stepca:latest in the Artifact Registry repository created here, which an immutable repository (registry_immutable_tags) cannot hold"
   type        = string
   default     = ""
 }
 
 variable "nginx_image" {
-  description = "nginx image that fronts step-ca. Empty uses the repository, image nginx:latest"
+  description = "nginx image that fronts step-ca (see stepca_image). Empty falls back to nginx:latest in the repository (mutable repository only)"
   type        = string
   default     = ""
 }
 
 variable "webhook_image" {
-  description = "device-trust-webhook image. Empty uses the repository, image webhook:latest"
+  description = "device-trust-webhook image (see stepca_image). Empty falls back to webhook:latest in the repository (mutable repository only)"
   type        = string
   default     = ""
 }
@@ -245,4 +245,15 @@ variable "ceremony_members" {
   description = "IAM members (for example \"user:you@example.com\") who may sign with the root and intermediate keys while scripts/pki.sh runs. Project Owner is not enough: using a key to sign is a separate permission. Remove them (and apply) afterwards. They get no access to the runtime's secrets or database"
   type        = list(string)
   default     = []
+}
+
+variable "registry_immutable_tags" {
+  description = <<-EOT
+    Make the Artifact Registry tags immutable (default). A tag, once pushed, can never point at different bytes, and
+    scripts/push-images.sh writes the images' digests to images.auto.tfvars for the service to use, so what runs is
+    exactly what was pushed. Set false for a repository you already run with the older flow (re-pushing the tag
+    "latest" and changing `roll`)
+  EOT
+  type        = bool
+  default     = true
 }
