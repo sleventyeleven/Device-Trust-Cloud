@@ -41,16 +41,17 @@ echo "Repository: $URL ($PLATFORM)"
 gc auth print-access-token | tr -d '\r' | docker login -u oauth2accesstoken --password-stdin "$HOST" >/dev/null
 
 echo "== step-ca $STEPCA_VERSION (mirrored from Docker Hub)"
-docker pull --quiet --platform "$PLATFORM" "smallstep/step-ca:$STEPCA_VERSION" >/dev/null
-docker tag "smallstep/step-ca:$STEPCA_VERSION" "$URL/stepca:latest"
-docker push --quiet "$URL/stepca:latest" >/dev/null
+# Copy the whole multi-platform image index registry to registry. A local pull plus tag is not
+# used: with the containerd image store a tag can hold several platforms and push the wrong one
+# (an amd64 step-ca reached an ARM64 task and died with "exec format error").
+docker buildx imagetools create --tag "$URL/stepca:latest" "smallstep/step-ca:$STEPCA_VERSION" >/dev/null
 
 echo "== nginx"
 docker build --quiet --platform "$PLATFORM" -t "$URL/nginx:latest" ../images/nginx >/dev/null
 docker push --quiet "$URL/nginx:latest" >/dev/null
 
 echo "== webhook (built from $ROOT/webhook)"
-docker build --quiet --platform "$PLATFORM" --build-arg "TARGETARCH=amd64" \
+docker build --quiet --platform "$PLATFORM" --build-arg "TARGETARCH=${PLATFORM#linux/}" \
   -f ../images/webhook/Dockerfile -t "$URL/webhook:latest" "$ROOT/webhook" >/dev/null
 docker push --quiet "$URL/webhook:latest" >/dev/null
 

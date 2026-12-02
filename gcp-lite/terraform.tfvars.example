@@ -9,7 +9,7 @@ kms_key_ring_name = "dtw-lite-1"
 
 # While you run scripts/pki.sh: the identity that signs the root and intermediate.
 # Remove it (and apply) afterwards.
-ceremony_members = ["user:you@example.com"]
+ceremony_members = ["user:you@example.com"]   # the address `gcloud config get-value account` prints
 
 # kms_protection_level = "SOFTWARE"        # a few cents a month instead of about $2.50 per key
 # kms_destroy_scheduled_duration = "86400s" # for tests: a destroyed key version bills until this passes

@@ -1,5 +1,8 @@
 # Public results of scripts/pki.sh (root.crt, intermediate.crt, a CSR). Nothing secret, but generated.
 pki-out/
 
+# The device allowlist: hostnames and serial numbers.
+devices.csv
+
 # The repository-wide rules ignore *.md; this belongs to the deployment.
 !README.md

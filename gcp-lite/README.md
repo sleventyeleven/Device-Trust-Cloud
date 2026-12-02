@@ -6,7 +6,8 @@ of two Certificate Authority Service Enterprise CAs, plus $0.50 per certificate.
 trades away a managed CA's revocation endpoints and console for short-lived
 certificates, an issuance ledger and Cloud Audit Logs.
 
-> **Status: applied, tested and destroyed on a real project (2026-12-01).** It is the
+> **Status: applied, tested and destroyed on a real project (2026-12-01, twice: once while building it,
+> once more following this README alone).** It is the
 > Cloud Run counterpart of [aws-lite](../aws-lite/README.md). The full flow below ran end
 > to end: three applies, the ceremony on HSM keys, images, enrollment, replay and
 > unknown-host refusal, renewal, the ledger, a device-list change, leaf renewal, a bad
@@ -92,12 +93,89 @@ terraform output enroll_url
 answers 404, which is harmless. The startup probe reaches it inside the instance.
 
 Point the SCEP profile at `enroll_url`, with the provisioner names as in `variables.tf`.
-Enrollment phrases are created with the `dtw` admin commands, with `DTW_DB` set to
-`terraform output -raw webhook_db` (see `webhook/README.md`).
+Keep your real `devices.csv` out of version control; it holds device serial numbers (this
+directory's `.gitignore` already excludes it). For `ceremony_members`, use the identity
+`gcloud config get-value account` prints, as `user:<that address>`.
+
+### Create a phrase and try an enrollment
+
+The `dtw` admin commands (`webhook/README.md`) are in the webhook image that
+`push-images.sh` built and pushed, so nothing else has to be installed. They reach Firestore
+with your application default credentials:
+
+```bash
+IMG=$(terraform output -raw artifact_registry)/webhook:latest
+ADC=~/.config/gcloud/application_default_credentials.json   # on Windows: %APPDATA%\gcloud\...
+dtw() { docker run --rm -i -v "$PWD:/w" -v "$ADC:/adc.json:ro" -e GOOGLE_APPLICATION_CREDENTIALS=/adc.json \
+        -e DTW_DB="$(terraform output -raw webhook_db)" "$IMG" "$@"; }
+
+dtw phrase new -wordlist /w/words.txt -expires-in 72h     # one word per line; prints only the phrase
+echo "$PHRASE" | dtw challenge -phrase-file - <SERIAL>     # the challenge a device would send
+dtw issued list                                           # every certificate step-ca issued
+```
+
+To test without a managed device, use the same client the install scripts download,
+[`scepclient` from micromdm/scep](https://github.com/micromdm/scep/releases), pointed at
+`enroll_url` with `-cn <hostname>` and `-challenge <the challenge>`. The `run.app` address
+already has a publicly trusted certificate, so the client needs no extra trust to call it. A
+second use of the same phrase, and a host that is not in `devices.csv`, are both refused.
+Unlike aws-lite, which has no port 80 at all, the `run.app` address answers a plain-HTTP
+request on port 80 (the test saw the connection succeed but did not record the response).
 
 **Key ring names are permanent.** Cloud KMS never deletes a key ring or a key, and a name
 once used can never be used again in that project. After a `terraform destroy`, a new
 deployment in the same project needs a new `kms_key_ring_name`.
+
+## Option: a managed root (`root_mode = "external"` with CA Service)
+
+If you want Google's service to hold the root, create a root CA in CA Service (Enterprise tier,
+about $200 a month while it exists) and have it sign only this one intermediate. Nothing else
+changes: set `root_mode = "external"` (no root key is created in Cloud KMS), run
+`scripts/pki.sh init --root-crt root.crt`, sign the CSR it writes, then run
+`scripts/pki.sh init --root-crt root.crt --intermediate-crt signed.crt` (a file holding the certificate
+followed by its issuers is fine; the script keeps the first one).
+
+```bash
+gcloud privateca pools create root-pool --location=us-central1 --tier=enterprise
+gcloud privateca roots create root-ca --pool=root-pool --location=us-central1   --subject="CN=Device Trust Root, O=<your org>" --key-algorithm=rsa-pkcs1-4096-sha256   --max-chain-length=1 --validity=P5Y --auto-enable
+gcloud privateca roots describe root-ca --pool=root-pool --location=us-central1   --format="value(pemCaCertificates)" | sed 's/\n/
+/g' > root.crt
+```
+
+**Make the pool, not a template, the limit.** A signing identity holding
+`roles/privateca.certificateRequester` on the pool can request certificates with or without a
+template, and a template only restricts requests that name it. On a test pool such an identity could
+issue a certificate from the root with no template at all (a plain end-entity certificate carrying a
+SAN built from the CSR's subject), could have a CSR's extended key usage copied into a CA
+certificate (until the pool listed no passthrough extensions), and a 10-year request was shortened to
+the limit rather than refused. An
+issuance policy on the root pool closes all of that, because it applies to every request:
+
+```yaml
+# policy.yaml, then: gcloud privateca pools update root-pool --location=us-central1 --issuance-policy=policy.yaml
+maximumLifetime: 94608000s            # 3 years
+allowedKeyTypes:
+- rsa: {minModulusSize: 3072, maxModulusSize: 3072}      # the intermediate's key type
+allowedIssuanceModes: {allowCsrBasedIssuance: true, allowConfigBasedIssuance: false}
+identityConstraints:
+  allowSubjectPassthrough: true
+  allowSubjectAltNamesPassthrough: false
+  celExpression: {expression: 'subject.common_name == "Device Trust Lite Intermediate CA"'}
+baselineValues:
+  caOptions: {isCa: true, maxIssuerPathLength: 0}
+  keyUsage: {baseKeyUsage: {certSign: true, crlSign: true}}
+passthroughExtensions: {knownExtensions: []}
+```
+
+With that policy a requester that only has `certificateRequester` on the pool got, for every request,
+a CA certificate with pathlen 0 and certSign and crlSign only (a CSR asking for pathlen 5, server and
+client auth and a SAN came back with pathlen 0 and none of the others); a different subject name or an
+RSA-2048 key was refused; a longer lifetime was shortened to three years. It could not disable the CA or
+revoke a certificate. **What it cannot do:** the policy checks the CSR's name and key type, not whose key it
+is, so anyone holding that role can have *any* RSA-3072 key they generate certified as a subordinate CA
+under your root. Keep the role on one identity, audit it, and treat the root as compromised if it leaks.
+Do not attach a certificate template as well: a template that prohibits part of the pool's baseline values
+is refused.
 
 ## Day-two operations
 
@@ -150,7 +228,20 @@ enabled. **Destroy also removes the project-level Cloud KMS audit-log setting an
 service agent role, even if the project had them before this root was applied** (Terraform
 adopts an existing identical binding and removes it again). If other work in the project needs
 them, set `enable_kms_audit_logs = false` and `grant_run_service_agent = false` before the first
-apply, or re-add them afterwards.
+apply, or re-add them afterwards:
+
+```bash
+N=$(gcloud projects describe <project> --format='value(projectNumber)')
+gcloud projects add-iam-policy-binding <project> --condition=None --role=roles/run.serviceAgent \
+  --member="serviceAccount:service-$N@serverless-robot-prod.iam.gserviceaccount.com"
+gcloud projects get-iam-policy <project> --format=json > policy.json
+# add to policy.json: "auditConfigs": [{"service": "cloudkms.googleapis.com",
+#   "auditLogConfigs": [{"logType": "DATA_READ"}, {"logType": "DATA_WRITE"}]}]
+gcloud projects set-iam-policy <project> policy.json
+```
+
+Then delete the generated local files: `pki-out/` and your `devices.csv`. Remember that the
+key ring name is now used up.
 
 ## What is and is not verified
 
@@ -191,7 +282,25 @@ zeros that nothing sets, so every plan showed a change (now ignored); and `/heal
 reserved by Google's front end (documented above). Running `scripts/push-images.sh` while
 Terraform was applying collided on the state file's lock on Windows; run them one at a time.
 
-Not proven: a custom domain, `min_instances = 1`, the `allUsers` binding under an
-organisation policy that forbids it, `root_mode = "external"` (it plans, the signing
-hand-off was not run), `SOFTWARE` keys, enrollment at fleet volume, and the install scripts
-against this endpoint.
+Second live run (2026-12-01), with the other settings, then destroyed (32 resources, plus the CA Service
+pool, root CA and signer):
+
+- **`root_mode = "external"` with a CA Service root**: `pki.sh init --root-crt` printed the CSR, a template-free
+  request to a root pool carrying the issuance policy above returned a pathlen-0 intermediate, and
+  `pki.sh init --root-crt --intermediate-crt` finished the ceremony. The first attempt failed because
+  `gcloud` writes the certificate and then its issuers to `--cert-output-file`; `pki.sh` now keeps the first
+  certificate only. The checks of what the signing identity can and cannot do are in the section above.
+- **`kms_protection_level = "SOFTWARE"`**: the same `cloudkms:` signing worked, enrollment, replay and
+  unknown-host refusal, renewal and the ledger as before.
+- **`min_instances = 1`**: one revision, always one instance; requests answered in about 0.11 s, including the
+  first after several idle minutes. Not compared against a cold start in the same run (the 5.5 s figure above is
+  from the earlier `min_instances = 0` run).
+- **The ledger read on real Firestore** (`GetIssued`, used by `/validate`): the store test suite, including the
+  ledger test, passed against the deployment's database using a collection prefix of its own.
+- With `enable_kms_audit_logs = false` and `grant_run_service_agent = false` the destroy left the project's
+  Cloud KMS audit configuration and the Cloud Run service agent role in place.
+
+Not proven: a custom domain, the `allUsers` binding under an organisation policy that forbids it, enrollment
+at fleet volume, calls made as the runtime account against the root key or another database (impersonating it
+needs a role nobody granted, and granting one was refused during the test), and the install scripts against this
+endpoint.

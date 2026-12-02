@@ -168,7 +168,9 @@ then run:  scripts/pki.sh init --root-crt <root.crt> --intermediate-crt <signed.
 MSG
       return 0
     fi
-    cp "$int_in" "$WORK/intermediate.crt"
+    # An external signer may hand back a chain (gcloud writes the certificate and then its
+    # issuers): keep only the first certificate, which is the intermediate.
+    awk '/-----BEGIN CERTIFICATE-----/{n++} n==1{print} /-----END CERTIFICATE-----/&&n==1{exit}' "$int_in" > "$WORK/intermediate.crt"
   fi
 
   step certificate inspect intermediate.crt --short

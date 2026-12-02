@@ -188,7 +188,7 @@ variable "task_memory" {
 }
 
 variable "cpu_architecture" {
-  description = "X86_64 or ARM64. ARM64 is cheaper but needs images built for it (scripts/push-images.sh --platform linux/arm64); it has not been tested"
+  description = "X86_64 or ARM64. ARM64 is cheaper but needs images built for it (scripts/push-images.sh --platform linux/arm64); tested on 2026-12-01"
   type        = string
   default     = "X86_64"
 

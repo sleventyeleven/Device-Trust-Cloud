@@ -40,9 +40,10 @@ echo "Repository: $URL ($PLATFORM)"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
 
 echo "== step-ca $STEPCA_VERSION (mirrored from Docker Hub)"
-docker pull --quiet --platform "$PLATFORM" "smallstep/step-ca:$STEPCA_VERSION" >/dev/null
-docker tag "smallstep/step-ca:$STEPCA_VERSION" "$URL:stepca"
-docker push --quiet "$URL:stepca"
+# Copy the whole multi-platform image index registry to registry. A local pull plus tag is not
+# used: with the containerd image store a tag can hold several platforms and push the wrong one
+# (an amd64 step-ca reached an ARM64 task and died with "exec format error").
+docker buildx imagetools create --tag "$URL:stepca" "smallstep/step-ca:$STEPCA_VERSION" >/dev/null
 
 echo "== nginx"
 docker build --quiet --platform "$PLATFORM" -t "$URL:nginx" ../images/nginx >/dev/null
