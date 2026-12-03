@@ -23,4 +23,24 @@ resource "aws_dynamodb_table" "state" {
   }
 
   deletion_protection_enabled = var.state_deletion_protection
+
+  # Optional expiry of ledger and use records (see ledger_retention_days). The
+  # webhook writes a "ttl" attribute (epoch seconds) on those items only when it is
+  # started with a retention; every other item (phrases, pins, devices) has none and
+  # so never expires. DynamoDB deletes expired items within about 48 hours, free.
+  dynamic "ttl" {
+    for_each = var.ledger_retention_days > 0 ? [1] : []
+
+    content {
+      attribute_name = "ttl"
+      enabled        = true
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.ledger_retention_days == 0 || (can(regex("^[0-9]+h$", var.cert_lifetime)) && local.ledger_retention_hours >= tonumber(trimsuffix(var.cert_lifetime, "h")) + 168)
+      error_message = "ledger_retention_days needs cert_lifetime in whole hours (such as 720h) and must be at least that lifetime plus 7 days: /validate needs the ledger row of every certificate that has not expired."
+    }
+  }
 }

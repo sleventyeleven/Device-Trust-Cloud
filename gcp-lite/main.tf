@@ -12,6 +12,11 @@ locals {
   firestore_loc  = var.firestore_location != "" ? var.firestore_location : var.region
   root_in_kms    = var.root_mode == "kms"
 
+  # Where the device list lives: a file in a Secret Manager secret (the default) or
+  # the Firestore database (devices_source = "store").
+  devices_from_file      = var.devices_source == "file"
+  ledger_retention_hours = var.ledger_retention_days * 24
+
   registry      = "${var.region}-docker.pkg.dev/${var.project_id}/${var.name}"
   stepca_image  = var.stepca_image != "" ? var.stepca_image : "${local.registry}/stepca:latest"
   nginx_image   = var.nginx_image != "" ? var.nginx_image : "${local.registry}/nginx:latest"

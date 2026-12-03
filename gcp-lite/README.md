@@ -61,7 +61,10 @@ it is **destroyed** (a version scheduled for destruction still bills for the who
 30 days by default), and a disabled root key still bills. Hence: `root_mode = "external"`
 removes one key, and for a test use `kms_destroy_scheduled_duration = "86400s"` (set when
 the key is created; it cannot be changed later). With `min_instances = 1` the service has
-no cold start, at roughly $5 to $7 more (an estimate, not measured).
+no cold start, at roughly **$13 to $16.50 a month more** (2 vCPU and 0.5 GiB kept allocated across the three containers, at
+Cloud Run's list price for an idle minimum instance; the earlier "$5 to $7" was wrong). Measured on the live service: one
+instance billable every second (60 s a minute), 0.5 GiB of memory allocated continuously and no CPU allocated while idle; the
+report on the bill is what settles the CPU part.
 
 ## Deploy
 
@@ -207,10 +210,32 @@ seconds after it was disabled and refused 2.5 minutes after, so treat the root a
 unusable only once a few minutes have passed. The same eventual consistency applies to IAM
 changes.
 
+## Device list in Firestore (optional)
+
+By default the allowlist is `devices_file`, kept in a Secret Manager secret: 64 KiB per version holds about 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serial numbers and notes), and changing it creates a new revision. For a larger fleet, or to change devices without a deploy, keep the list in the Firestore database:
+
+```hcl
+devices_source = "store"      # default "file"; leave devices_file empty
+device_cache   = "30s"        # optional; a removed device stays allowed this long (at most 10m). Default: no cache
+```
+
+No devices secret (or its IAM binding) is created and the webhook gets `-devices-from-store`. The list starts empty, so load it before devices enroll, from a laptop (`DTW_DB` is the `webhook_db` output):
+
+```bash
+export DTW_DB="$(terraform output -raw webhook_db)"
+dtw devices import devices.csv -dry-run && dtw devices import devices.csv
+```
+
+A lookup is one document get per request, whatever the number of devices; 10,000 devices (two documents each) stay inside Firestore's free quota, which is $0. The runtime's `roles/datastore.user` already covers it; whoever runs `dtw devices` needs the same. To move an existing `devices.csv` and back, and the other commands, see `webhook/README.md` ("The device list").
+
+## Expiring the ledger (optional)
+
+`ledger_retention_days = 90` creates a Firestore TTL policy on the `expire_at` field of the `dtw_issued` and `dtw_uses` collections and makes the webhook put that field on each ledger document and enrollment use record. It must be at least `cert_lifetime` plus 7 days (Terraform checks this for a `cert_lifetime` in whole hours), because `/validate` needs the entry of every certificate that has not expired. **Firestore bills TTL deletes as ordinary deletes** (cents at fleet scale), and runs them typically within 24 hours. Phrases, pins and devices never expire. Without Terraform: `gcloud firestore fields ttls update expire_at --collection-group=dtw_issued --enable-ttl --database=NAME`, and the same for `dtw_uses`. Documents written before it was turned on are removed with `dtw prune`. Default `0`: nothing expires.
+
 Also true: `public_access` (the invoker role for `allUsers`) is required because devices
 have no Google identity, and an organisation policy on domain-restricted sharing can forbid
-it. Only `/scep/*` answers; nginx returns 404 for anything else. The device list is limited
-by Secret Manager's 64 KiB per version (about 1,500 devices). Windows `curl` (schannel)
+it. Only `/scep/*` answers; nginx returns 404 for anything else. The device list in the default
+`devices_source = "file"` is limited by Secret Manager's 64 KiB per version (about 1,000 to 2,850 devices, typically about 1,500; see "Device list in Firestore" below for the larger option). Windows `curl` (schannel)
 refuses certificates from this CA because there is no revocation endpoint, so Windows
 scripts use the platform SCEP client or `--ssl-no-revoke`.
 
@@ -365,15 +390,33 @@ pool, root CA and signer):
 - **`kms_protection_level = "SOFTWARE"`**: the same `cloudkms:` signing worked, enrollment, replay and
   unknown-host refusal, renewal and the ledger as before.
 - **`min_instances = 1`**: one revision, always one instance; requests answered in about 0.11 s, including the
-  first after several idle minutes. Not compared against a cold start in the same run (the 5.5 s figure above is
-  from the earlier `min_instances = 0` run).
+  first after several idle minutes. Compared in the second live test below with `min_instances = 0` in the same project.
 - **The ledger read on real Firestore** (`GetIssued`, used by `/validate`): the store test suite, including the
   ledger test, passed against the deployment's database using a collection prefix of its own.
 - With `enable_kms_audit_logs = false` and `grant_run_service_agent = false` the destroy left the project's
   Cloud KMS audit configuration and the Cloud Run service agent role in place.
 
-Not proven: a custom domain, the `allUsers` binding under an organisation policy that forbids it, enrollment
-at fleet volume, calls made as the runtime account against the root key or another database (impersonating it
+### Second live test (2026-12-02): the device list in Firestore, fleet volume, expiry
+
+A new deployment (key ring `dtw-lite-4`, `SOFTWARE` keys, `devices_source = "store"`, `ledger_retention_days = 60`,
+`enable_kms_audit_logs = false` and `grant_run_service_agent = false`, so the project's existing audit configuration and
+service agent role were not touched), then destroyed.
+
+| Check | Result |
+| --- | --- |
+| Loading the list | `dtw devices import` of 5,000 devices: 80 s from a laptop (10,000 documents) |
+| Single use, replay, unlisted host, removal | 1 of 12 clients racing for one phrase succeeded; the replay and the unlisted host were refused; a removed device's renewal was refused at once |
+| Enrollment fleet, 12-way parallel, each device with its own new phrase | 2,000 devices: 99.1 percent on the first try (the failures were the client's own signing-time quirk), all within two tries; 13 to 17 a second |
+| PKIOperation, step-ca's request time | p50 192 ms with 500 phrases valid, 225 ms with 1,000 (and 100,000 extra documents), 294 ms (p95 410, p99 577) with 1,000 to 2,000. Renewals: p50 74 ms, p95 112 ms; 1,990 of 1,990 first try at 33 a second |
+| What the enrollment check costs on Firestore | it reads every valid phrase, one document read each: 2,783,319 document reads and 123,996 writes for the whole test (5,000 imports, 100,000 seeded documents, 2,000 enrollments, 1,990 renewals), about $0.9 at list price before the free quota. A phrase per device multiplies: give phrases a short life or revoke them once used |
+| TTL | both policies (`dtw_issued`, `dtw_uses`, field `expire_at`) `ACTIVE`; a ledger document carried `expire_at` = written + 60 days; a device and a pin carried none. Firestore bills TTL deletes as deletes; none happened in the test |
+| Cold start | after 16 minutes idle with `min_instances = 0`: first request 5.8 s, then 0.12 s. With `min_instances = 1`: 0.18 s after 20 idle minutes |
+| Audit log against the ledger | 3,999 ledger rows; 4,001 `AsymmetricSign` entries by the runtime service account (the 2 extra are the signature step-ca makes when an instance starts) |
+| The public URL | every path except `/scep/<provisioner>` 404; `OPTIONS`, `DELETE`, `PATCH` 403, `PUT` 411, `TRACE` 405; a body over 1 MiB 413 (up to 32 MiB); a 9,000-character URL 414; no step-ca endpoint other than SCEP reachable; plain HTTP on port 80 answers 302 to the https address |
+| The logs | 44,456 entries: no phrase, challenge, device serial number, private key or Authorization header. Hostnames appear. step-ca's own request line keeps the query string (for a GET `PKIOperation` the whole encrypted message) |
+
+Not proven: a custom domain, the `allUsers` binding under an organisation policy that forbids it, more than 2,000
+devices enrolled in one run, actual TTL deletions, calls made as the runtime account against the root key or another database (impersonating it
 needs a role nobody granted, and granting one was refused during the test), and the install scripts against this
 endpoint.
 

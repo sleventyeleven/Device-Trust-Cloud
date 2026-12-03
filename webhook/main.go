@@ -25,8 +25,11 @@ Usage: device-trust-webhook <command> [flags]
   uses reset <hostname> let a host enroll again with a phrase it has already used
   pins list             show the key each host enrolled with (what renewals must match)
   pins clear <hostname> forget a host's key; it must enroll again before it can renew
+  devices <command>     keep the device list in the datastore: import, add, remove, list, count, export
   issued list           list the certificates step-ca reported issuing (the ledger)
+  prune                delete ledger rows and use records nothing needs any more (-older-than, -dry-run)
   challenge <serial>    print the challenge for a device serial number
+  bootstrap             write step-ca's configuration from Parameter Store and Secrets Manager (for a Lambda function)
 
 Every command accepts -h. The state lives in -db or $DTW_DB: a SQLite file
 (default device-trust-webhook.db), firestore://PROJECT[/DATABASE] or
@@ -68,6 +71,12 @@ func run(args []string, e env) int {
 		err = cmdIssued(rest, e)
 	case "challenge":
 		err = cmdChallenge(rest, e)
+	case "bootstrap":
+		err = cmdBootstrap(rest, e)
+	case "prune":
+		err = cmdPrune(rest, e)
+	case "devices":
+		err = cmdDevices(rest, e)
 	default:
 		fmt.Fprintf(e.stderr, "unknown command %q\n\n%s", cmd, usage)
 		return 2

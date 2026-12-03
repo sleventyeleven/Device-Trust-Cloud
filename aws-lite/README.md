@@ -153,9 +153,31 @@ outside (only `/scep/*` is forwarded; the load balancer checks it inside).
 | A cold-start-free service | one always-on task. Replacement during deployments takes about 2 minutes (the new task serves within 70 seconds) |
 | Platform-managed ALB certificate renewal (when using the private CA) | `scripts/pki.sh alb-cert`, or use a public ACM certificate |
 
+## Device list in the table (optional)
+
+By default the allowlist is `devices_file`, kept in a Secrets Manager secret ($0.40 a month plus $0.06 for its version): 64 KB per version holds about 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serial numbers and notes), and changing it replaces the task. For a larger fleet, or to change devices without a deploy, keep the list in the DynamoDB state table:
+
+```hcl
+devices_source = "store"      # default "file"; leave devices_file empty
+device_cache   = "30s"        # optional; a removed device stays allowed this long (at most 10m). Default: no cache
+```
+
+No devices secret is created and the webhook gets `-devices-from-store`. The list starts empty, so load it before devices enroll (from a laptop; the table name is the `webhook_db` output):
+
+```bash
+export DTW_DB="$(terraform output -raw webhook_db)"
+dtw devices import devices.csv -dry-run && dtw devices import devices.csv
+```
+
+A lookup is one consistent `GetItem` per request, whatever the number of devices; 10,000 devices occupy about 3 MB (under a cent a month), and the first import costs about $0.05 in write units. The task role's existing DynamoDB permissions already cover it (`GetItem`, `PutItem`, `DeleteItem`, `Query`; IAM authorises the transactions through the item actions they contain); the administrator running `dtw devices` needs the same on the table. To move an existing `devices.csv` and back, and the other commands, see `webhook/README.md` ("The device list").
+
+## Expiring the ledger (optional)
+
+`ledger_retention_days = 90` enables DynamoDB TTL (attribute `ttl`) on the state table and makes the webhook put an expiry on each ledger row and enrollment use record. It must be at least `cert_lifetime` plus 7 days (Terraform checks this for a `cert_lifetime` in whole hours), because `/validate` needs the row of every certificate that has not expired. Deletes are free and typically happen within 48 hours; phrases, pins and devices never expire. Rows written before it was turned on are removed with `dtw prune`. Default `0`: nothing expires.
+
 Also true: a single task is a single point of failure during its
 replacement windows (set `desired_count = 2` to avoid it, at twice the compute);
-the device list is limited by Secrets Manager's 64 KB (about 1,500 devices);
+the device list in the default `devices_source = "file"` is limited by Secrets Manager's 64 KB per version (about 1,000 to 2,850 devices, typically about 1,500; see "Device list in the table" below for the larger option);
 tasks have public IPs because there is no NAT gateway (their security group still
 accepts traffic only from the load balancer); Windows `curl` (schannel) refuses
 this CA's certificates because there is no revocation endpoint, so Windows scripts

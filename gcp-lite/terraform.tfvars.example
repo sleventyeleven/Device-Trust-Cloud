@@ -18,3 +18,7 @@ ceremony_members = ["user:you@example.com"]   # the address `gcloud config get-v
 # root_key_enabled = false
 # service_enabled  = true
 # devices_file     = "devices.csv"
+# Or keep the device list in Firestore instead of a file (no redeploy to change it, no size
+# limit; load it with `dtw devices import`). Leave devices_file empty then:
+# devices_source   = "store"
+# device_cache     = "30s"          # optional, store only; see gcp-lite/README.md

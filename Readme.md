@@ -61,20 +61,21 @@ trust certificate enrollment over SCEP.
 ## Low-cost variants
 
 The deployment below uses two managed CAs (Google CA Service Enterprise: about $400 a
-month plus $0.50 per certificate). Two alternatives keep the same SCEP enrollment and the
+month plus $0.50 per certificate). Three alternatives keep the same SCEP enrollment and the
 same install scripts, hold the intermediate key in a non-exportable cloud KMS key, and run
 step-ca (no database) with the webhook on a container that costs very little:
 
 | Directory | Cloud | Runtime | Rough cost |
 | --- | --- | --- | --- |
 | [`gcp-lite/`](gcp-lite/README.md) | Google Cloud | Cloud Run, Cloud KMS HSM, Firestore | about $5 a month |
+| [`aws-lambda/`](aws-lambda/README.md) | AWS | one Lambda function (container image) behind a function URL, KMS, DynamoDB | about $3 a month |
 | [`aws-lite/`](aws-lite/README.md) | AWS | one Fargate task behind an HTTPS ALB, KMS, DynamoDB | about $35 to $45 a month |
 
 They give up OCSP/CRL, a CA console and per-certificate telemetry, and replace them with
 short-lived certificates, an issuance ledger, cloud audit logs and an optional
 [`/validate`](webhook/README.md) endpoint for a gateway. Each README has its own cost
 table, deploy steps, teardown and a list of what was and was not verified. The per-device
-challenge webhook is part of both. The AWS Private CA variant (the AWS counterpart of this
+challenge webhook is part of all three. The AWS Private CA variant (the AWS counterpart of this
 deployment) is a beta on the `aws-support` branch.
 
 ## Prerequisites

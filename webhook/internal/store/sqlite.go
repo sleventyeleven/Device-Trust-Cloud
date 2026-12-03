@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS pins (
 	phrase_id INTEGER NOT NULL,
 	set_at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS devices (
+	host   TEXT PRIMARY KEY,
+	serial TEXT NOT NULL UNIQUE,
+	note   TEXT NOT NULL
+);
 `
 
 // SQLite is a Store held in a single SQLite file.
@@ -147,8 +152,10 @@ func (s *SQLite) ListPhrases(ctx context.Context) ([]Phrase, error) {
 
 // ActivePhrases returns the phrases that are neither revoked nor expired at now.
 func (s *SQLite) ActivePhrases(ctx context.Context, now time.Time) ([]Phrase, error) {
+	// No use counts here: they are not needed to decide an enrollment (Uses stays 0).
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+phraseCols+` FROM phrases WHERE revoked_at IS NULL AND expires_at > ? ORDER BY id`, ts(now))
+		`SELECT id, phrase, created_at, expires_at, revoked_at, 0 FROM phrases
+		 WHERE revoked_at IS NULL AND expires_at > ? ORDER BY id`, ts(now))
 	if err != nil {
 		return nil, err
 	}
@@ -358,4 +365,18 @@ func (s *SQLite) ListIssued(ctx context.Context) ([]Issued, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+var _ pruner = (*SQLite)(nil)
+
+// deleteIssued removes one ledger row (used by Prune).
+func (s *SQLite) deleteIssued(ctx context.Context, serial string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM issued WHERE serial = ?`, serial)
+	return err
+}
+
+// deleteUse removes one use record (used by Prune).
+func (s *SQLite) deleteUse(ctx context.Context, phraseID int64, host string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM uses WHERE phrase_id = ? AND device = ?`, phraseID, host)
+	return err
 }

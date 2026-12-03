@@ -55,6 +55,16 @@ locals {
   stepca_port  = 9000
   nginx_port   = 8080
   config_dir   = "/cfg"
+
+  # Where the device list lives: a file in a Secrets Manager secret (the default) or
+  # the state table (devices_source = "store"). The pieces of the init script and
+  # of the webhook command that differ are built here, so that with the default
+  # they come out byte for byte as they always were.
+  devices_from_file      = var.devices_source == "file"
+  ledger_retention_hours = var.ledger_retention_days * 24
+  devices_write          = local.devices_from_file ? "clean \"$DEVICES\"          > ${local.config_dir}/devices.csv" : "# the device list is in the datastore (devices_source = store): no file is written"
+  devices_file_arg       = local.devices_from_file ? " devices.csv" : ""
+  devices_args           = local.devices_from_file ? ["-devices", "${local.config_dir}/devices.csv"] : ["-devices-from-store"]
 }
 
 data "aws_subnet" "chosen" {

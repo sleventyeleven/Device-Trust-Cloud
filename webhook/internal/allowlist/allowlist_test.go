@@ -111,3 +111,62 @@ func TestLoadErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestNewDevice(t *testing.T) {
+	d, err := NewDevice(" "+strings.ToLower(sampleHost)+"\r\n", strings.ToLower(sampleSerial), "  a note, with a comma  ")
+	if err != nil || d != (Device{Hostname: sampleHost, Serial: sampleSerial, Note: "a note, with a comma"}) {
+		t.Errorf("NewDevice = %+v, %v", d, err)
+	}
+	for name, c := range map[string][2]string{
+		"empty host":   {"", "S"},
+		"empty serial": {"H", " "},
+		"bad host":     {"H\x01", "S"},
+		"bad serial":   {"H", "S\x7f"},
+		"long host":    {strings.Repeat("H", 65), "S"},
+	} {
+		if _, err := NewDevice(c[0], c[1], ""); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+// Parse is what the file is read with, and what `devices import` reads a file with,
+// so the two cannot disagree about a line.
+func TestParseMatchesTheFile(t *testing.T) {
+	devs, err := Parse(strings.NewReader(sample), "inline")
+	if err != nil || len(devs) != 2 || devs[0].Hostname != sampleHost || devs[0].Note != "Test laptop, with a comma" {
+		t.Fatalf("Parse = %+v, %v", devs, err)
+	}
+	p := filepath.Join(t.TempDir(), "devices.csv")
+	write(t, p, sample, time.Now())
+	l, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range devs {
+		if got, ok, _ := l.Lookup(d.Hostname); !ok || got != d {
+			t.Errorf("file has %+v, Parse has %+v", got, d)
+		}
+	}
+}
+
+func TestParseErrorsNameTheLine(t *testing.T) {
+	for name, content := range map[string]string{
+		"one column":         "ok,S1\njusthost\n",
+		"bad hostname":       "ok,S1\n\nhost\x01name,S2\n",
+		"empty serial":       "host,\n",
+		"duplicate hostname": "AAA,S1\naaa,S2\n",
+		"duplicate serial":   "AAA,S1\nBBB,s1\n",
+	} {
+		_, err := Parse(strings.NewReader(content), "list.csv")
+		if err == nil || !strings.HasPrefix(err.Error(), "list.csv line ") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := Parse(strings.NewReader("ok,S1\n\nhost\x01name,S2\n"), "x"); err == nil || !strings.Contains(err.Error(), "line 3") {
+		t.Errorf("line number: %v", err)
+	}
+	if devs, err := Parse(strings.NewReader("# only comments\n\n"), "x"); err != nil || len(devs) != 0 {
+		t.Errorf("comments only: %+v, %v", devs, err)
+	}
+}

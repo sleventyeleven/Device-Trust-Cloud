@@ -227,7 +227,32 @@ variable "log_retention_days" {
 # ---------------------------------------------------------------------------
 
 variable "devices_file" {
-  description = "Path to the device allowlist CSV (hostname,serial per line), read at plan time. Required when service_enabled. Stored in Secrets Manager (64 KB limit, roughly 1,500 devices); changing it replaces the task"
+  description = "Path to the device allowlist CSV (hostname,serial per line), read at plan time. Required when service_enabled and devices_source = \"file\"; leave empty with \"store\". Stored in Secrets Manager, whose 64 KB limit holds roughly 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serial numbers and notes); changing it replaces the task"
+  type        = string
+  default     = ""
+}
+
+variable "devices_source" {
+  description = <<-EOT
+    Where the webhook reads the list of devices that may enroll. "file" (default): the devices_file CSV, kept in a
+    Secrets Manager secret and read when the task starts, so changing it replaces the task; it holds up to about
+    1,000 to 2,850 devices (typically about 1,500). "store": the devices live in the state table (the DynamoDB table
+    Terraform makes), are looked up by key on every request and are managed with `dtw devices import/add/remove`
+    from a laptop, so a change takes effect at once with no redeploy and there is no practical limit (10,000
+    devices occupy about 3 MB, under a cent a month). With "store" no secret is created, devices_file must be empty, and the
+    list starts empty: nothing can enroll until you run `dtw devices import`. See aws-lite/README.md.
+  EOT
+  type        = string
+  default     = "file"
+
+  validation {
+    condition     = contains(["file", "store"], var.devices_source)
+    error_message = "devices_source must be \"file\" or \"store\"."
+  }
+}
+
+variable "device_cache" {
+  description = "With devices_source = \"store\": remember a device for this long (a Go duration such as 30s; at most 10m) instead of reading it from the table on every request. Empty (default) reads every time. A device removed from the list stays allowed for up to this long. Ignored with \"file\""
   type        = string
   default     = ""
 }
@@ -304,4 +329,22 @@ variable "task_egress_cidrs" {
   EOT
   type        = list(string)
   default     = ["0.0.0.0/0"]
+}
+
+variable "ledger_retention_days" {
+  description = <<-EOT
+    0 (default): the issuance ledger and the enrollment use records are kept forever, as always. A number of days:
+    DynamoDB TTL is enabled on the state table and the webhook marks each ledger row and use record to expire
+    that many days after it is written (but never before its certificate or phrase has expired, plus 7 days).
+    Must be at least cert_lifetime plus 7 days, because /validate needs the ledger row of every certificate that
+    has not expired. DynamoDB deletes within about 48 hours of the time, at no charge. Records written before this
+    was turned on have no expiry: delete them with `dtw prune`.
+  EOT
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.ledger_retention_days >= 0 && floor(var.ledger_retention_days) == var.ledger_retention_days
+    error_message = "ledger_retention_days must be 0 or a whole number of days."
+  }
 }

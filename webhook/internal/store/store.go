@@ -94,6 +94,9 @@ type Store interface {
 	// ListPhrases returns every phrase, oldest first.
 	ListPhrases(ctx context.Context) ([]Phrase, error)
 	// ActivePhrases returns the phrases that are neither revoked nor expired at now.
+	// It is on the enrollment path, so it reads only the phrase records and never
+	// grows with the number of devices, uses or certificates; Phrase.Uses is not
+	// filled in (ListPhrases does that).
 	ActivePhrases(ctx context.Context, now time.Time) ([]Phrase, error)
 	// RevokePhrase invalidates a phrase immediately. Revoking twice is not an error.
 	RevokePhrase(ctx context.Context, id int64, now time.Time) error
@@ -128,6 +131,10 @@ type Store interface {
 	// GetIssued returns the ledger entry for a serial (lower-case hex, no leading
 	// zeros), and whether there is one.
 	GetIssued(ctx context.Context, serial string) (Issued, bool, error)
+
+	// The device list kept in the datastore, used instead of an allowlist file
+	// when the server runs with -devices-from-store.
+	Devices
 
 	Close() error
 }

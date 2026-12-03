@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go/middleware"
 
 	"github.com/sleventyeleven/Device-Trust-Cloud/webhook/internal/challenge"
 )
@@ -34,17 +35,37 @@ import (
 //	USE#<host> / <phrase id>   one per (phrase, host)
 //	PIN     / <host>
 //	ISSUED  / <serial>
+//	DEVICE  / <host>          the device list, when it lives here (devices.go)
+//	DEVSERIAL / <serial>      makes each device serial number unique
 //
 // Enroll uses a transaction, so a use and its pin are written together or not at
 // all, and the "use" write is conditional so a phrase can only be consumed once.
 type DynamoDB struct {
 	c     *dynamodb.Client
 	table string
+
+	// retention, if positive, puts a "ttl" attribute (epoch seconds) on ledger and use
+	// items, which DynamoDB deletes after when TTL is enabled on that attribute
+	// (see retention.go).
+	retention time.Duration
 }
 
-var _ Store = (*DynamoDB)(nil)
+func (s *DynamoDB) setRetention(d time.Duration) { s.retention = d }
 
-func openDynamo(target string) (Store, error) {
+var (
+	_ Store    = (*DynamoDB)(nil)
+	_ retainer = (*DynamoDB)(nil)
+	_ pruner   = (*DynamoDB)(nil)
+)
+
+// ttlAttr is the attribute DynamoDB TTL is told to watch (aws-lite/state.tf).
+const ttlAttr = "ttl"
+
+func openDynamo(target string) (Store, error) { return openDynamoOpts(target, nil) }
+
+// openDynamoOpts is openDynamo with extra SDK middleware, which the tests use to
+// count the requests the store makes.
+func openDynamoOpts(target string, apiOpts []func(*middleware.Stack) error) (Store, error) {
 	u, err := url.Parse(target)
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("dynamodb target must look like dynamodb://TABLE: %q", target)
@@ -62,6 +83,7 @@ func openDynamo(target string) (Store, error) {
 		return nil, fmt.Errorf("load AWS configuration: %w", err)
 	}
 	c := dynamodb.NewFromConfig(cfg, func(o *dynamodb.Options) {
+		o.APIOptions = append(o.APIOptions, apiOpts...)
 		if ep := q.Get("endpoint"); ep != "" {
 			o.BaseEndpoint = aws.String(ep)
 		}
@@ -237,14 +259,19 @@ func (s *DynamoDB) AddPhrase(ctx context.Context, phrase string, now, expires ti
 	return id, nil
 }
 
-func (s *DynamoDB) loadPhrases(ctx context.Context) ([]Phrase, error) {
-	useItems, err := s.scanPrefix(ctx, "USE#")
-	if err != nil {
-		return nil, err
-	}
+// loadPhrases reads the phrase records (one Query on the PHRASE partition, which
+// holds nothing else). Only withUses also counts how many hosts used each phrase,
+// which takes a scan of the whole table, so only the admin listing asks for it.
+func (s *DynamoDB) loadPhrases(ctx context.Context, withUses bool) ([]Phrase, error) {
 	uses := map[int64]int{}
-	for _, it := range useItems {
-		uses[getN(it, "phrase_id")]++
+	if withUses {
+		useItems, err := s.scanPrefix(ctx, "USE#")
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range useItems {
+			uses[getN(it, "phrase_id")]++
+		}
 	}
 	items, err := s.query(ctx, "PHRASE")
 	if err != nil {
@@ -265,12 +292,16 @@ func (s *DynamoDB) loadPhrases(ctx context.Context) ([]Phrase, error) {
 	return out, nil
 }
 
-// ListPhrases returns every phrase, oldest first.
-func (s *DynamoDB) ListPhrases(ctx context.Context) ([]Phrase, error) { return s.loadPhrases(ctx) }
+// ListPhrases returns every phrase, oldest first, with its use count.
+func (s *DynamoDB) ListPhrases(ctx context.Context) ([]Phrase, error) {
+	return s.loadPhrases(ctx, true)
+}
 
 // ActivePhrases returns the phrases that are neither revoked nor expired at now.
+// It reads only the phrase records, whatever else the table holds, and leaves
+// Uses at zero.
 func (s *DynamoDB) ActivePhrases(ctx context.Context, now time.Time) ([]Phrase, error) {
-	all, err := s.loadPhrases(ctx)
+	all, err := s.loadPhrases(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -316,11 +347,22 @@ func (s *DynamoDB) Enroll(ctx context.Context, phraseID int64, host, txn string,
 		"pk": str("PIN"), "sk": str(host), "host": str(host), "pubkey": blob(pubkey),
 		"phrase_id": num(phraseID), "set_at": num(ts(now)),
 	}
+	useItem := map[string]types.AttributeValue{
+		"pk": str(usePK), "sk": str(padID(phraseID)), "device": str(host), "phrase_id": num(phraseID),
+		"txn": str(txn), "used_at": num(ts(now)),
+	}
+	if s.retention > 0 {
+		// A use must outlive its phrase, or the phrase could be used again.
+		expires := now
+		if got, err := s.c.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.table, Key: key("PHRASE", padID(phraseID)), ConsistentRead: aws.Bool(true)}); err != nil {
+			return false, err
+		} else if len(got.Item) > 0 {
+			expires = fromTS(getN(got.Item, "expires"))
+		}
+		useItem[ttlAttr] = num(ts(useExpiry(s.retention, now, expires)))
+	}
 	_, err := s.c.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
-		{Put: &types.Put{TableName: &s.table, ConditionExpression: aws.String("attribute_not_exists(pk)"), Item: map[string]types.AttributeValue{
-			"pk": str(usePK), "sk": str(padID(phraseID)), "device": str(host), "phrase_id": num(phraseID),
-			"txn": str(txn), "used_at": num(ts(now)),
-		}}},
+		{Put: &types.Put{TableName: &s.table, ConditionExpression: aws.String("attribute_not_exists(pk)"), Item: useItem}},
 		{Put: &types.Put{TableName: &s.table, Item: pinItem}},
 	}})
 	if err == nil {
@@ -418,12 +460,16 @@ func (s *DynamoDB) RecordIssued(ctx context.Context, c Issued) error {
 	if c.Serial == "" {
 		return errors.New("certificate has no serial number")
 	}
-	_, err := s.c.PutItem(ctx, &dynamodb.PutItemInput{TableName: &s.table, Item: map[string]types.AttributeValue{
+	item := map[string]types.AttributeValue{
 		"pk": str("ISSUED"), "sk": str(c.Serial), "serial": str(c.Serial), "host": str(c.Host),
 		"provisioner": str(c.Provisioner), "txn": str(c.Txn), "not_before": num(ts(c.NotBefore)),
 		"not_after": num(ts(c.NotAfter)), "key_sha256": str(c.KeySHA256),
 		"dns_names": str(strings.Join(c.DNSNames, ",")), "recorded_at": num(ts(c.RecordedAt)),
-	}})
+	}
+	if s.retention > 0 {
+		item[ttlAttr] = num(ts(ledgerExpiry(s.retention, c)))
+	}
+	_, err := s.c.PutItem(ctx, &dynamodb.PutItemInput{TableName: &s.table, Item: item})
 	return err
 }
 
@@ -461,4 +507,16 @@ func issuedFromItem(it map[string]types.AttributeValue) Issued {
 		c.DNSNames = strings.Split(names, ",")
 	}
 	return c
+}
+
+// deleteIssued removes one ledger row (used by Prune).
+func (s *DynamoDB) deleteIssued(ctx context.Context, serial string) error {
+	_, err := s.c.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &s.table, Key: key("ISSUED", serial)})
+	return err
+}
+
+// deleteUse removes one use record (used by Prune).
+func (s *DynamoDB) deleteUse(ctx context.Context, phraseID int64, host string) error {
+	_, err := s.c.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &s.table, Key: key("USE#"+host, padID(phraseID))})
+	return err
 }

@@ -46,14 +46,18 @@ locals {
   EOT
 
   # Files the webhook reads. Each is mounted from its own secret.
-  webhook_files = {
-    chain   = { secret = google_secret_manager_secret.pki["webhook-chain"].secret_id, file = "chain.crt" }
-    key     = { secret = google_secret_manager_secret.pki["webhook-key"].secret_id, file = "key" }
-    devices = { secret = google_secret_manager_secret.devices.secret_id, file = "devices.csv" }
-  }
+  webhook_files = merge(
+    {
+      chain = { secret = google_secret_manager_secret.pki["webhook-chain"].secret_id, file = "chain.crt" }
+      key   = { secret = google_secret_manager_secret.pki["webhook-key"].secret_id, file = "key" }
+    },
+    local.devices_from_file ? {
+      devices = { secret = google_secret_manager_secret.devices[0].secret_id, file = "devices.csv" }
+    } : {},
+  )
 
   # A new revision (and so a reload of "latest" secrets) when the device list changes.
-  devices_sha = var.devices_file != "" ? substr(sha256(file(var.devices_file)), 0, 40) : "none"
+  devices_sha = !local.devices_from_file ? "store" : var.devices_file != "" ? substr(sha256(file(var.devices_file)), 0, 40) : "none"
 
   stepca_secret_env = {
     ROOT_CRT         = "root-crt"
@@ -167,24 +171,38 @@ resource "google_cloud_run_v2_service" "this" {
     containers {
       name  = "webhook"
       image = local.webhook_image
-      args = [
+      args = concat([
         "serve",
         # Cloud Run's startup probe reaches the container by its address, not
         # loopback, so this binds all interfaces. Only nginx's port is routed to.
         "-listen", "0.0.0.0:${local.webhook_port}",
         "-tls-cert", "/secrets/wh-chain/chain.crt",
         "-tls-key", "/secrets/wh-key/key",
-        "-devices", "/secrets/wh-devices/devices.csv",
+        ], local.devices_from_file ? ["-devices", "/secrets/wh-devices/devices.csv"] : ["-devices-from-store"], [
         "-enroll-provisioner", var.enroll_provisioner,
         "-renew-provisioner", var.renew_provisioner,
         # A static ca.json cannot hold a webhook signing secret, so step-ca signs
         # with an empty key. Nothing outside the instance can reach this port.
         "-no-signing-secret",
-      ]
+      ])
 
       env {
         name  = "DTW_DB"
         value = "firestore://${var.project_id}/${google_firestore_database.state.name}"
+      }
+      dynamic "env" {
+        for_each = !local.devices_from_file && var.device_cache != "" ? [var.device_cache] : []
+        content {
+          name  = "DTW_DEVICE_CACHE"
+          value = env.value
+        }
+      }
+      dynamic "env" {
+        for_each = var.ledger_retention_days > 0 ? { DTW_LEDGER_RETENTION = "${local.ledger_retention_hours}h", DTW_CERT_LIFETIME = var.cert_lifetime } : {}
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
       dynamic "volume_mounts" {
         for_each = local.webhook_files
@@ -219,8 +237,20 @@ resource "google_cloud_run_v2_service" "this" {
       error_message = "With registry_immutable_tags the service runs images by digest: run scripts/push-images.sh, which writes stepca_image, nginx_image and webhook_image to images.auto.tfvars (or set them yourself)."
     }
     precondition {
-      condition     = var.devices_file != ""
-      error_message = "service_enabled needs devices_file, the allowlist CSV the webhook enforces."
+      condition     = !local.devices_from_file || var.devices_file != ""
+      error_message = "service_enabled needs devices_file, the allowlist CSV the webhook enforces (or devices_source = \"store\", with the devices in the Firestore database)."
+    }
+    precondition {
+      condition     = local.devices_from_file || var.devices_file == ""
+      error_message = "devices_file is not used with devices_source = \"store\": the devices live in the Firestore database (load them with dtw devices import). Remove devices_file."
+    }
+    precondition {
+      condition     = var.ledger_retention_days == 0 || (can(regex("^[0-9]+h$", var.cert_lifetime)) && local.ledger_retention_hours >= tonumber(trimsuffix(var.cert_lifetime, "h")) + 168)
+      error_message = "ledger_retention_days needs cert_lifetime in whole hours (such as 720h) and must be at least that lifetime plus 7 days: /validate needs the ledger row of every certificate that has not expired."
+    }
+    precondition {
+      condition     = var.device_cache == "" || !local.devices_from_file
+      error_message = "device_cache only applies with devices_source = \"store\"."
     }
   }
 

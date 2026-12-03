@@ -207,6 +207,8 @@ device-trust-webhook serve -devices devices.csv -db webhook.db \
 | Flag | Meaning |
 | --- | --- |
 | `-devices` | allowlist file (env `DTW_DEVICES`); re-read when it changes |
+| `-devices-from-store`, `-device-cache` | keep the device list in the datastore instead (env `DTW_DEVICES_FROM_STORE`, `DTW_DEVICE_CACHE`); exclusive with `-devices`; see "The device list" |
+| `-ledger-retention`, `-cert-lifetime` | let the datastore expire ledger and use records (env `DTW_LEDGER_RETENTION`, `DTW_CERT_LIFETIME`); off by default; see "Expiring old records" |
 | `-enroll-provisioner`, `-renew-provisioner` | SCEP provisioner names to serve (at least one); requests from any other name are refused |
 | `-tls-cert`, `-tls-key` | **required**: step-ca only calls `https` webhook URLs. Re-read when the files change, so renewing the certificate needs no restart |
 | `-insecure-http` | plain HTTP, for local testing only |
@@ -216,6 +218,54 @@ device-trust-webhook serve -devices devices.csv -db webhook.db \
 | `-db` | where the state lives (env `DTW_DB`): a SQLite file, `firestore://PROJECT[/DATABASE]` or `dynamodb://TABLE?region=REGION`; see "Where the state lives". Phrases are stored in plaintext because they must be recomputable, so protect it: a SQLite file is created mode 0600 |
 
 Logs never contain phrases, challenges, keys or serial numbers.
+
+### The device list: a file or the datastore
+
+Which devices may enroll is a list of `HOSTNAME,SERIAL[,note]` lines. It comes from one of two places; the server needs exactly one (it refuses to start with neither or both):
+
+| | File (`-devices FILE`, `DTW_DEVICES`) | Datastore (`-devices-from-store`, `DTW_DEVICES_FROM_STORE=true`) |
+| --- | --- | --- |
+| Where | a file next to the server; on the Terraform deployments a Secrets Manager / Secret Manager secret | the same database as the state (SQLite, Firestore or DynamoDB) |
+| Size | the whole file is read into memory, and a secret holds 64 KiB per version: about 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serials and notes) | no practical limit: tested with 100,000 devices |
+| Changing it | edit the file; on the Terraform deployments this replaces the task or creates a revision | `dtw devices import/add/remove`, from a laptop with ordinary cloud credentials; effective on the next request, no redeploy |
+| Cost of a lookup | none (in memory) | one read by key: a DynamoDB `GetItem` (consistent, 1 read unit), a Firestore document get, an indexed SQLite select. Never a scan or a list, so it costs the same with 10 devices or 100,000 |
+| Monthly cost | $0.40 for the secret and $0.06 for its version on AWS (Secret Manager: similar) | 10,000 devices are about 3 MB: under a cent on DynamoDB, and inside Firestore's free quota |
+
+The file mode is unchanged and stays the default. The rules are the same in both: hostnames and serial numbers are upper-cased and trimmed as `challenge.NormalizeSerial` does, a hostname appears once, no two hosts share a serial number, and a note is optional. The datastore adds two limits so that every record can be exported and imported back: a note is at most 512 bytes with no control characters, and a hostname or serial may not contain a comma (a hostname may not start with `#`).
+
+```bash
+dtw devices import devices.csv -dry-run      # shows + added, ~ changed, - removed lines and the totals; writes nothing
+dtw devices import devices.csv               # writes only the records that differ; devices not in the file are kept
+dtw devices import devices.csv -prune        # also removes the devices that are not in the file
+dtw devices add LAPTOP-0042 SN12345 "front desk"      # -replace to change an existing host
+dtw devices remove LAPTOP-0042               # refused on the next request, for enrollment, renewal and /validate
+dtw devices list -n 20
+dtw devices count
+dtw devices export > devices.csv             # the same format; import reads it back and `-devices` accepts it
+```
+
+Flags may come before or after the file name; `FILE` can be `-` for standard input. `-prune` with an empty file is refused (it would remove every device). An import that would give one serial to two hosts (a listed host wants the serial of a stored host that is not in the file) is refused whole, naming the hosts; use `-prune` or remove the other host first. Hosts that swap serials in one import are written correctly but are briefly absent from the list while it runs (on SQLite the whole import is one transaction, so not even that). A first import writes two records per device; on DynamoDB that is 4 write units per device (transactions), about $0.05 for 10,000 devices, once.
+
+**Moving an existing `devices.csv`.** Load it with `dtw devices import devices.csv`, check with `dtw devices count` and `dtw devices list`, then switch the server to `-devices-from-store` (on the Terraform deployments: `devices_source = "store"` and empty `devices_file`, then apply; this removes the devices secret). Going back is `dtw devices export > devices.csv`, `devices_source = "file"` and `devices_file = "devices.csv"`. Until the import has run, a server in datastore mode refuses every request (it logs a warning at start when the list is empty).
+
+**Failure and removal.** A datastore error is a 500 (step-ca retries once), never "not on the list", so an outage fails closed. `-device-cache DURATION` (`DTW_DEVICE_CACHE`, off by default, at most 10 minutes) remembers a device that is on the list for that long, to save reads on `/validate`-heavy gateways. **It delays removal: a device you remove (or whose serial you change) stays allowed on a server that has it cached for up to that long.** Devices that are not on the list are never cached, so adding one takes effect at once. Leave it off unless the reads matter.
+
+Measured on DynamoDB Local with that many devices, ledger rows and use records in the table (the enrollment check used to read the whole table, because it counted uses nothing needed):
+
+| Rows of each kind | enrollment check before | `ActivePhrases` now | device lookup |
+| --- | --- | --- | --- |
+| 1,500 | 6,004 items, 119 read units, 41 ms | 1 item, 1 read unit, 1 ms | 1 item, 1 read unit, 1 ms |
+| 10,000 | 40,004 items, 802 read units, 0.5 s | the same | the same |
+| 100,000 | 400,004 items, 8,239 read units, 39.9 s (step-ca gives a webhook call 10 s) | the same | the same |
+
+Reproduce with `DTW_BENCH_SIZES=1500,10000,100000 go test -run MeasureEnrollmentCost -v ./internal/store` against DynamoDB Local and the Firestore emulator (see "Build and test"). Firestore: one document read per call at every size. The admin listings `phrase list` and `uses list` still read all uses (on DynamoDB, a table scan that now also passes the device records), which is cheap for an occasional admin command.
+
+### Expiring old records
+
+Nothing the webhook writes expires by default: each certificate adds a ledger row and each enrollment a use record, forever. Two ways to bound them, both optional.
+
+* **TTL (DynamoDB, Firestore).** `-ledger-retention DURATION` (`DTW_LEDGER_RETENTION`) with `-cert-lifetime DURATION` (`DTW_CERT_LIFETIME`, the lifetime step-ca gives certificates) makes the server write an expiry time on each ledger row and use record, which the datastore deletes after it passes. The server refuses to start if the retention is less than the certificate lifetime plus 7 days, because `/validate` needs the ledger row of every certificate that has not expired; a row is also never set to expire sooner than 7 days after its certificate does, and a use record never before its phrase expires (or a host could enroll twice with one phrase). Phrases, pins and devices are never given an expiry. The datastore must have TTL switched on for the field: DynamoDB attribute `ttl` (Terraform: `ledger_retention_days` in `aws-lite`; deletes are free, typically within 48 hours); Firestore field `expire_at` on the collections `dtw_issued` and `dtw_uses` (Terraform: `ledger_retention_days` in `gcp-lite`, or `gcloud firestore fields ttls update expire_at --collection-group=dtw_issued --enable-ttl --database=NAME`, and the same for `dtw_uses`). **Firestore bills TTL deletes as ordinary deletes** (cents at fleet scale). Records written before it was turned on carry no expiry; `prune` removes them. Not available on SQLite.
+* **`dtw prune [-older-than 720h] [-dry-run]`** for SQLite and anyone not using TTL. It deletes ledger rows whose certificate expired more than that long ago, and use records whose phrase expired or was revoked more than that long ago (or no longer exists). Safe to run any time, and from a schedule; `-dry-run` counts first.
 
 ### Where the state lives
 
@@ -373,6 +423,10 @@ DTW_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 go test ./internal/store/
 
 # or real DynamoDB in a region (creates and deletes its own tables)
 DTW_TEST_DYNAMODB_REGION=us-east-2 go test ./internal/store/
+
+# or the Firestore emulator, no project needed (any project name works)
+docker run -d --rm -p 8080:8080 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators gcloud beta emulators firestore start --host-port=0.0.0.0:8080
+FIRESTORE_EMULATOR_HOST=localhost:8080 DTW_TEST_FIRESTORE_PROJECT=emulator-test go test ./internal/store/
 ```
 
 The tests generate every secret, the device identity and a request in step-ca's layout (around a freshly made CSR) when they start, so nothing secret-shaped or captured from a real machine is checked in. The layout itself is exercised against a real step-ca in the deployment tests.
