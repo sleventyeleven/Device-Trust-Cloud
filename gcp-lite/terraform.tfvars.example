@@ -17,8 +17,14 @@ ceremony_members = ["user:you@example.com"]   # the address `gcloud config get-v
 # After scripts/pki.sh init and scripts/push-images.sh:
 # root_key_enabled = false
 # service_enabled  = true
-# devices_file     = "devices.csv"
-# Or keep the device list in Firestore instead of a file (no redeploy to change it, no size
-# limit; load it with `dtw devices import`). Leave devices_file empty then:
-# devices_source   = "store"
+#
+# The device list lives in Firestore by default (devices_source = "store", recommended: no redeploy to
+# change it, no size limit). Leave devices_file empty and load it with `dtw devices import devices.csv`
+# after the apply (see "Deploy" in gcp-lite/README.md).
+# devices_source   = "store"        # the default
 # device_cache     = "30s"          # optional, store only; see gcp-lite/README.md
+#
+# The alternative: keep the list in a file, held in a Secret Manager secret (about 1,000 to 2,850
+# devices; changing it needs an apply).
+# devices_source   = "file"
+# devices_file     = "devices.csv"

@@ -190,24 +190,23 @@ variable "webhook_image" {
 }
 
 variable "devices_file" {
-  description = "CSV of hostname,serial lines the webhook enforces. Required when service_enabled and devices_source = \"file\"; leave empty with \"store\". Stored in Secret Manager (64 KiB per version: roughly 1,000 to 2,850 devices, typically about 1,500, depending on the length of the hostnames, serial numbers and notes); editing it and applying creates a new revision"
+  description = "CSV of hostname,serial lines the webhook enforces. Only for devices_source = \"file\" (then required when service_enabled); leave empty with the default \"store\". Stored in Secret Manager (64 KiB per version: roughly 1,000 to 2,850 devices, typically about 1,500, depending on the length of the hostnames, serial numbers and notes); editing it and applying creates a new revision"
   type        = string
   default     = ""
 }
 
 variable "devices_source" {
   description = <<-EOT
-    Where the webhook reads the list of devices that may enroll. "file" (default): the devices_file CSV, kept in a
-    Secret Manager secret and mounted into the service, so changing it creates a new revision; it holds up to about
-    1,000 to 2,850 devices (typically about 1,500). "store": the devices live in the Firestore database (the one
-    Terraform makes), are looked up by document ID on every request and are managed with `dtw devices
-    import/add/remove` from a laptop, so a change takes effect at once with no redeploy and there is no practical
-    limit (10,000 devices fit well inside Firestore's free quota). With "store" no devices secret is created,
+    Where the webhook reads the list of devices that may enroll. "store" (default): the devices live in the Firestore
+    database (the one Terraform makes), are looked up by document ID on every request and are managed with `dtw
+    devices import/add/remove` from a laptop, so a change takes effect at once with no redeploy and there is no
+    practical limit (10,000 devices fit well inside Firestore's free quota). No devices secret is created,
     devices_file must be empty, and the list starts empty: nothing can enroll until you run `dtw devices import`.
-    See gcp-lite/README.md.
+    "file": the devices_file CSV, kept in a Secret Manager secret and mounted into the service, so changing it
+    creates a new revision; it holds up to about 1,000 to 2,850 devices (typically about 1,500). See gcp-lite/README.md.
   EOT
   type        = string
-  default     = "file"
+  default     = "store"
 
   validation {
     condition     = contains(["file", "store"], var.devices_source)
@@ -216,7 +215,7 @@ variable "devices_source" {
 }
 
 variable "device_cache" {
-  description = "With devices_source = \"store\": remember a device for this long (a Go duration such as 30s; at most 10m) instead of reading it from Firestore on every request. Empty (default) reads every time. A device removed from the list stays allowed for up to this long. Ignored with \"file\""
+  description = "With devices_source = \"store\": remember a device for this long (a Go duration such as 30s; at most 10m) instead of reading it from Firestore on every request. Empty (default) reads every time. A device removed from the list stays allowed for up to this long. Not allowed with \"file\""
   type        = string
   default     = ""
 }

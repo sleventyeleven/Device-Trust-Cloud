@@ -1,7 +1,7 @@
 # One Secret Manager secret per file. scripts/pki.sh adds the versions for the
 # certificates and the two software keys (so they never enter Terraform state);
-# the device allowlist is the one value Terraform manages. With
-# devices_source = "store" there is no allowlist secret: the devices live in the
+# the device allowlist is the one value Terraform manages, and only with
+# devices_source = "file". With the default, "store", there is no allowlist secret: the devices live in the
 # Firestore database and are managed with `dtw devices` (see webhook/README.md).
 
 resource "google_secret_manager_secret" "pki" {

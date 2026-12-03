@@ -205,10 +205,12 @@ cmd_alb_cert() {
   [ -n "$domain" ] || domain=$(out alb_dns_name)
 
   get_param intermediate-crt "$WORK/intermediate.crt"
+  # Backdated five minutes: ACM refuses a certificate that is "valid in the future", and a workstation clock a few
+  # seconds ahead of AWS's (found on the test machine) makes a certificate that starts now exactly that.
   echo "Issuing the load balancer certificate for $domain from the KMS intermediate..."
   step certificate create "$domain" alb.crt alb.key --profile leaf \
     --ca intermediate.crt --ca-kms awskms: --ca-key "$INTERMEDIATE_KEY" \
-    --san "$domain" --no-password --insecure --not-after "$ALB_LIFETIME" --force >/dev/null
+    --san "$domain" --no-password --insecure --not-before -5m --not-after "$ALB_LIFETIME" --force >/dev/null
 
   local arn="" tfvars=$PWD/pki.auto.tfvars
   if [ -f "$tfvars" ]; then

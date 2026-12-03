@@ -45,11 +45,11 @@ resource "aws_lambda_function" "this" {
     }
     precondition {
       condition     = !local.devices_from_file || var.devices_file != ""
-      error_message = "service_enabled needs devices_file, the allowlist CSV the webhook enforces (or devices_source = \"store\", with the devices in the state table)."
+      error_message = "devices_source = \"file\" needs devices_file, the allowlist CSV the webhook enforces (or leave devices_source at its default \"store\", with the devices in the state table)."
     }
     precondition {
       condition     = local.devices_from_file || var.devices_file == ""
-      error_message = "devices_file is not used with devices_source = \"store\": the devices live in the state table (load them with dtw devices import). Remove devices_file."
+      error_message = "devices_file is only used with devices_source = \"file\". With the default \"store\" the devices live in the state table (load them with dtw devices import): remove devices_file, or set devices_source = \"file\" to keep the list in a secret."
     }
     precondition {
       condition     = var.device_cache == "" || !local.devices_from_file

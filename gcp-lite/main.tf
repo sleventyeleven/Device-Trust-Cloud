@@ -12,8 +12,8 @@ locals {
   firestore_loc  = var.firestore_location != "" ? var.firestore_location : var.region
   root_in_kms    = var.root_mode == "kms"
 
-  # Where the device list lives: a file in a Secret Manager secret (the default) or
-  # the Firestore database (devices_source = "store").
+  # Where the device list lives: the Firestore database (the default) or a file in
+  # a Secret Manager secret (devices_source = "file").
   devices_from_file      = var.devices_source == "file"
   ledger_retention_hours = var.ledger_retention_days * 24
 

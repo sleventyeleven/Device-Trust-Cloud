@@ -1,4 +1,4 @@
-# The device allowlist (hostname,serial per line), used only with devices_source = "file" (the default). It is operational
+# The device allowlist (hostname,serial per line), used only with devices_source = "file" (the default is "store"). It is operational
 # data, so it lives in Secrets Manager rather than in the function's configuration; the function reads it at start.
 # Everything else the function needs (certificates and the two software keys) is written to Parameter Store by
 # scripts/pki.sh and never passes through Terraform state.

@@ -32,9 +32,8 @@ module "stepca_config" {
 }
 
 locals {
-  # Where the device list lives: a file in a Secrets Manager secret (the default) or the state table (devices_source =
-  # "store"). The settings that differ are built here so that with the default the function's configuration is what it
-  # always was.
+  # Where the device list lives: the state table (the default) or a file in a Secrets Manager secret (devices_source =
+  # "file"). The settings that differ are built here.
   devices_from_file      = var.devices_source == "file"
   ledger_retention_hours = var.ledger_retention_days * 24
 }

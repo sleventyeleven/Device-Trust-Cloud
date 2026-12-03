@@ -23,6 +23,7 @@ root_key_enabled = true
 # service_enabled = true
 # devices_file    = "devices.csv"   # hostname,serial per line
 # Or keep the device list in the state table instead of a file (no redeploy to change it,
-# no size limit; load it with `dtw devices import`). Leave devices_file empty then:
+# no size limit; load it with `dtw devices import`). Leave devices_file empty then. This is the
+# default on aws-lambda and gcp-lite; here you have to ask for it:
 # devices_source  = "store"
 # device_cache    = "30s"           # optional, store only; see aws-lite/README.md

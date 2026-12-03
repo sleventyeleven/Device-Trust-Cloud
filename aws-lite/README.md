@@ -5,8 +5,13 @@ instead of the roughly $800 a month of two AWS Private CA subordinate CAs, plus
 about $0.60 per certificate. It trades away a managed CA's revocation endpoints and
 telemetry for short-lived certificates, an issuance ledger and CloudTrail.
 
+> **Which AWS variant?** For most deployments use [aws-lambda](../aws-lambda/README.md) (about $3 a month, device list in
+> the table by default). This root, the Fargate one, is the always-on alternative: pick it for a custom domain, or when a policy
+> forbids public Lambda function URLs. Its `devices_source` still defaults to `"file"`; `"store"` (below) works the same way as
+> on aws-lambda and is recommended here too for a fleet of more than a few hundred devices or to change devices without a deploy.
+
 > **Status: applied, tested and destroyed on a real account (2026-11-30, and again on 2026-12-01
-> following this README alone).** The full
+> and twice on 2026-12-03 following this README alone).** The full
 > flow below ran end to end: three applies, the real-KMS ceremony, images, an
 > HTTPS-only ALB, enrollment, replay and unknown-host refusal, renewal, the issuance
 > ledger, a device-list change, a 600-request load check, and `terraform destroy`.
@@ -21,7 +26,7 @@ telemetry for short-lived certificates, an issuance ledger and CloudTrail.
                                            └─ webhook   per-device challenges, ledger ──▶ DynamoDB
  KMS: root key (optional) and intermediate key, both non-exportable
  Parameter Store: certificates and the two software keys (never in Terraform state)
- Secrets Manager: the device allowlist
+ Secrets Manager: the device allowlist (devices_source = "file", the default; none with "store")
 ```
 
 - **Intermediate key**: a non-exportable KMS key. step-ca never holds it; the task
@@ -115,14 +120,17 @@ credentials and the database from the environment:
 export AWS_PROFILE=<profile>
 eval "$(aws configure export-credentials --format env)"
 IMG=$(terraform output -raw webhook_image)
-dtw() { docker run --rm -i -v "$PWD:/w" -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+dtw() { docker run --rm -i -w /w -v "$PWD:/w" -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
         -e AWS_SESSION_TOKEN -e AWS_REGION=us-east-1 \
         -e DTW_DB="$(terraform output -raw webhook_db)" "$IMG" "$@"; }
 
-dtw phrase new -wordlist /w/words.txt -expires-in 72h     # one word per line; prints only the phrase
-echo "$PHRASE" | dtw challenge -phrase-file - <SERIAL>     # the challenge a device would send
-dtw issued list                                           # every certificate step-ca issued
+PHRASE=$(dtw phrase new -wordlist words.txt -expires-in 72h)   # words.txt: one word per line, at least 256 words; prints only the phrase
+echo "$PHRASE" | dtw challenge -phrase-file - <SERIAL>          # the challenge a device would send
+dtw issued list                                                # every certificate step-ca issued
 ```
+
+(Under Git Bash on Windows, set `MSYS_NO_PATHCONV=1` first, or Git Bash rewrites paths such as `/dtw/...` and `/w/...` in the commands;
+`scripts/push-images.sh` is the exception: it needs the conversion, so leave the variable unset for that script.)
 
 To test without a managed device, use the same client the install scripts download,
 [`scepclient` from micromdm/scep](https://github.com/micromdm/scep/releases), pointed at
@@ -153,7 +161,7 @@ outside (only `/scep/*` is forwarded; the load balancer checks it inside).
 | A cold-start-free service | one always-on task. Replacement during deployments takes about 2 minutes (the new task serves within 70 seconds) |
 | Platform-managed ALB certificate renewal (when using the private CA) | `scripts/pki.sh alb-cert`, or use a public ACM certificate |
 
-## Device list in the table (optional)
+## Device list in the table (optional here; the default on aws-lambda)
 
 By default the allowlist is `devices_file`, kept in a Secrets Manager secret ($0.40 a month plus $0.06 for its version): 64 KB per version holds about 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serial numbers and notes), and changing it replaces the task. For a larger fleet, or to change devices without a deploy, keep the list in the DynamoDB state table:
 
@@ -169,7 +177,7 @@ export DTW_DB="$(terraform output -raw webhook_db)"
 dtw devices import devices.csv -dry-run && dtw devices import devices.csv
 ```
 
-A lookup is one consistent `GetItem` per request, whatever the number of devices; 10,000 devices occupy about 3 MB (under a cent a month), and the first import costs about $0.05 in write units. The task role's existing DynamoDB permissions already cover it (`GetItem`, `PutItem`, `DeleteItem`, `Query`; IAM authorises the transactions through the item actions they contain); the administrator running `dtw devices` needs the same on the table. To move an existing `devices.csv` and back, and the other commands, see `webhook/README.md` ("The device list").
+A lookup is one consistent `GetItem` per request, whatever the number of devices; 10,000 devices occupy about 3 MB (under a cent a month), and the first import costs about $0.05 in write units. The task role's existing DynamoDB permissions already cover it (`GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan`, `DescribeTable`; IAM authorises the transactions through the item actions they contain); the administrator running `dtw devices` needs the same on the table. To move an existing `devices.csv` and back, and the other commands, see `webhook/README.md` ("The device list").
 
 ## Expiring the ledger (optional)
 
@@ -286,6 +294,9 @@ while pending. Two things are not managed by Terraform and must be removed by ha
 ```bash
 aws ssm delete-parameters --names $(aws ssm get-parameters-by-path --path /dtw/<name> \
     --query 'Parameters[].Name' --output text)
+# if your deployer may not call ssm:GetParametersByPath, name the six that pki.sh wrote:
+aws ssm delete-parameters --names /dtw/<name>/root-crt /dtw/<name>/intermediate-crt /dtw/<name>/decrypter-crt \
+    /dtw/<name>/decrypter-key /dtw/<name>/webhook-chain /dtw/<name>/webhook-key
 aws acm delete-certificate --certificate-arn <alb_certificate_arn from pki.auto.tfvars>
 ```
 
@@ -364,3 +375,29 @@ handling of `readonlyRootFilesystem`, of `drop` lists without `ALL`, and of owne
 `tmp` volumes), real KMS and DynamoDB calls from the non-root containers, the immutable-tag push against ECR
 (the script was run against a local registry), and `terraform apply` of any of it. The first deploy of this
 version is the test of those.
+
+### Third and fourth live runs (2026-12-03): this README followed step by step, in the default file mode and with the device list in the table
+
+Two deployments from an empty directory (`name = "dtw-pr5c"`: defaults; `name = "dtw-pr5d"`: `devices_source = "store"`,
+`device_cache = "30s"`, `ledger_retention_days = 60`), each destroyed and audited afterwards. This was the first deploy of the
+hardened containers and the immutable-tag push on AWS: Fargate accepted the read-only root filesystems, the capability lists and
+the non-root users, and the real KMS and DynamoDB calls worked from them. The steps that failed or needed a change are the
+first four rows.
+
+| What | Result |
+| --- | --- |
+| The init script on a Windows checkout | with `core.autocrlf=true` every file is checked out with CRLF line endings, and the init container stopped with `set: -: invalid option` (the task never started, the load balancer answered 503 for 3 minutes). The repository now has a `.gitattributes` that keeps `*.sh`, `*.tf` and Dockerfiles at LF; with an existing checkout, convert the files and apply again |
+| `scripts/pki.sh alb-cert` | ACM refused the certificate ("valid in the future") when the workstation's clock ran a few seconds ahead of AWS's; the script now starts the certificate five minutes in the past |
+| `terraform plan` after the apply | was not empty: ECS returns `add: []`, `hostPort`, `systemControls`, `volumesFrom` and `portMappings` that the task definition left unset, so every plan wanted a new task definition and every apply would have replaced the running task. They are named in `ecs.tf` now, and the plan after an apply is empty (checked against the live deployment) |
+| Teardown | `ssm get-parameters-by-path` is refused to a deployer without `ssm:GetParametersByPath`, so the six names are listed too |
+| Foundation apply (22 or 21 resources, the load balancer included) | 2 minutes 35 seconds and 2 minutes 20 seconds; the service apply (5 or 4 resources) 4 seconds |
+| The target healthy | 48 s and 43 s after the service apply returned; a changed `devices.csv` took effect for a renewal 50 s after the apply returned (the old task kept serving until then) |
+| Enrollment, each device with its own phrase, 12-way | 60 of 60 on the first try in both runs (p50 0.94 s and 1.16 s, 11 and 9 a second at 0.25 vCPU); renewals 60 of 60 |
+| Replay, an unlisted host, a renewal with another key, 12 clients racing for one phrase | refused, refused, refused, exactly 1 succeeded (both runs) |
+| Table list with `device_cache = "30s"` | a removed device renewed for 26 s more and was refused from 32 s |
+| TTL (with retention) | `ENABLED` on `ttl`; a use record carried `ttl` = used time + 60 days; 191 of 584 items carried it. Without retention the specification is `DISABLED` |
+| The task role | still holds `dynamodb:Scan`, `UpdateItem` and `DeleteItem`, which the Lambda variant dropped after finding the running code never uses them (see its README) |
+| CloudTrail against the ledger | `kms:Sign` events by the task role: 142 for 140 ledger rows plus the 2 tasks that started (a first task died before step-ca ran), and 130 for 129 rows plus 1 task |
+| The public URL | `/healthz` 404 (not forwarded), every other path 404, methods 403 or 405, bodies over 1 MiB 413, a 9,000-character URL 414; plain HTTP on port 80 times out; without the root trusted the TLS handshake fails |
+| The logs | 1,377 and 1,225 CloudWatch events: no phrase, challenge, serial number, private key or Authorization header |
+| The PR's claim that the defaults are unchanged | the plan for the same `terraform.tfvars` from the code before and after the change (27 resources to add, 29 resource changes in all) is identical in every attribute, including the task definition and every output |

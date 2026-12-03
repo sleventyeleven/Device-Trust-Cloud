@@ -9,8 +9,9 @@ while it is idle, there is no load balancer, and the HTTPS address carries an Am
 there is no certificate for you to rotate and devices need no extra trust to call it. It gives up a managed CA's revocation
 endpoints and telemetry for short-lived certificates, an issuance ledger and CloudTrail.
 
-> **Status: tested locally under the Lambda Runtime Interface Emulator, and applied, tested and destroyed once on a real
-> account (2026-12-02), with `terraform destroy` and an audit afterwards.** See "Live results" and "What is and is not verified".
+> **Status: tested locally under the Lambda Runtime Interface Emulator, and applied, tested and destroyed on a real
+> account (2026-12-02, and twice more on 2026-12-03 following this README step by step), with `terraform destroy` and an audit
+> afterwards.** See "Live results" and "What is and is not verified".
 
 ## What it builds
 
@@ -24,7 +25,7 @@ endpoints and telemetry for short-lived certificates, an issuance ledger and Clo
                          └─ webhook   per-device challenges, single-use phrases, ledger ──▶ DynamoDB
  KMS: root key (optional) and intermediate key, both non-exportable
  Parameter Store: certificates and the two software keys (never in Terraform state)
- Device allowlist: a Secrets Manager secret (default) or the DynamoDB table (devices_source = "store", see below)
+ Device allowlist: the DynamoDB table (default, devices_source = "store") or a Secrets Manager secret (devices_source = "file", see below)
 ```
 
 - **Intermediate key**: a non-exportable KMS key. step-ca never holds it; the function's execution role can call `kms:Sign` on it
@@ -34,8 +35,8 @@ endpoints and telemetry for short-lived certificates, an issuance ledger and Clo
   (`root_key_enabled = false`). Or `root_mode = "external"`: you keep the root offline or in a managed CA and sign the
   intermediate's CSR yourself. Both work as in aws-lite, with the same `scripts/pki.sh`.
 - **Configuration at start-up**: Lambda gives a function a writable `/tmp` and 4 KB of environment variables, so the image runs
-  `dtw bootstrap` first. It reads the certificates and the two software keys from Parameter Store and, in the default file mode,
-  the device list from Secrets Manager (with `devices_source = "store"` it reads no secret and writes no `devices.csv`), puts the
+  `dtw bootstrap` first. It reads the certificates and the two software keys from Parameter Store and, with `devices_source = "file"`,
+  the device list from Secrets Manager (in the default store mode it reads no secret and writes no `devices.csv`), puts the
   SCEP decrypter into step-ca's `ca.json`, and writes everything to `/tmp/cfg` with mode 0600. Only `ca.json` without the
   secrets (about 1.4 KB) is an environment variable; with every optional setting on, all the variables together are about
   1.7 KB of Lambda's 4 KB (Terraform checks the total).
@@ -49,7 +50,7 @@ endpoints and telemetry for short-lived certificates, an issuance ledger and Clo
 | Item | Per month |
 | --- | --- |
 | KMS: two keys ($1 each; one if `root_mode = "external"`) | $2.00 |
-| Secrets Manager (the device list; none with `devices_source = "store"`), Parameter Store advanced parameters (6 x $0.05), image storage, other | about $0.85 ($0.45 with the list in the table) |
+| Secrets Manager (none with the default `devices_source = "store"`; the device list with `"file"`), Parameter Store advanced parameters (6 x $0.05), image storage, other | about $0.45 ($0.85 with the list in a secret) |
 | Lambda (requests, GB-seconds including billed start-up) | $0.00 up to 100,000 certificates a month: inside the always-free 1 million requests and 400,000 GB-seconds |
 | KMS signing ($0.15 per 10,000 requests, one per certificate plus a few per new environment) | $0.19 at 10,000 certificates, $1.54 at 100,000 |
 | DynamoDB on demand, CloudWatch Logs (about 2 KB per request) | cents |
@@ -69,7 +70,7 @@ to `/dtw/<name>` (a log group this root creates), not Lambda's default `/aws/lam
 cd aws-lambda
 cp terraform.tfvars.example terraform.tfvars      # edit
 
-# 1. Foundation: keys, table, repository, secret, role (no function yet)
+# 1. Foundation: keys, table, repository, role (no function yet)
 terraform init
 terraform apply
 
@@ -83,14 +84,21 @@ scripts/pki.sh init
 #    and writes images.auto.tfvars with the image digest
 scripts/push-image.sh
 
-# 4. The function. Put hostname,serial lines in devices.csv first
+# 4. The function. The device list lives in the DynamoDB table (devices_source = "store", the default: no secret, no
+#    limit on the number, no redeploy to change it), so all terraform.tfvars needs is:
 #    service_enabled = true
-#    devices_file    = "devices.csv"
-#  or keep the list in the table instead (no secret, no limit on the number, no redeploy to change it; see "Where the
-#  device list lives"): devices_source = "store" and no devices_file, then load it with `dtw devices import devices.csv`
 terraform apply
 terraform output enroll_url
+
+# 5. Load the devices (hostname,serial per line in devices.csv); nothing can enroll until you do.
+#    This uses the dtw helper defined in the next section.
+dtw devices import devices.csv -dry-run && dtw devices import devices.csv
 ```
+
+**Recommended: the device list in the table (the default).** To keep the list in a file in a Secrets Manager secret instead
+(about 1,000 to 2,850 devices, changed with `terraform apply`), set `devices_source = "file"` and `devices_file = "devices.csv"` in
+step 4 and skip step 5; see "Where the device list lives". `devices_source` is a new variable in this root and defaults to
+`"store"`; there are no earlier deployments to migrate.
 
 Point the SCEP profile at `enroll_url`, with the provisioner names as in `variables.tf`. Keep your real `devices.csv` out of
 version control (this directory's `.gitignore` excludes it). The function URL has an Amazon certificate, so the install scripts
@@ -103,34 +111,44 @@ is slow, not lost. After `terraform apply` or `push-image.sh`, make one request 
 initialised in 0.3 to 0.7 s, and the first request to one took 0.8 to 1.5 s from outside, so provisioned concurrency is not needed
 (see "Live results").
 
-### Create a phrase and try an enrollment
+### Load the devices, create a phrase and try an enrollment
 
 The `dtw` admin commands are in the same image. They reach DynamoDB with your own AWS credentials:
 
 ```bash
 IMG=$(terraform output -raw admin_image)           # an arm64 image: on an x86 machine build with --platform linux/amd64 (see below)
 eval "$(aws configure export-credentials --format env)"
-dtw() { docker run --rm -i -v "$PWD:/w" -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION=us-east-1 \
+dtw() { docker run --rm -i -w /w -v "$PWD:/w" -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION=us-east-1 \
         -e DTW_DB="$(terraform output -raw webhook_db)" --entrypoint dtw "$IMG" "$@"; }
 
-dtw phrase new -wordlist /w/words.txt -expires-in 72h     # one word per line; prints only the phrase
-echo "$PHRASE" | dtw challenge -phrase-file - <SERIAL>     # the challenge a device would send
-dtw issued list                                           # every certificate step-ca issued
+dtw devices import devices.csv                                 # step 5 above: your hostname,serial list (add -dry-run first to check it)
+dtw devices count
+PHRASE=$(dtw phrase new -wordlist words.txt -expires-in 72h)   # words.txt: one word per line, at least 256 words; prints only the phrase
+echo "$PHRASE" | dtw challenge -phrase-file - <SERIAL>          # the challenge a device would send
+dtw issued list                                                # every certificate step-ca issued
 ```
+
+(Under Git Bash on Windows, set `MSYS_NO_PATHCONV=1` first, or Git Bash rewrites paths such as `/dtw/...` and `/w/...` in the commands.)
 
 To test without a managed device, use the same client the install scripts download,
 [`scepclient` from micromdm/scep](https://github.com/micromdm/scep/releases), pointed at `enroll_url` with `-cn <hostname>` and
-`-challenge <the challenge>`. A second use of the same phrase, and a host that is not in `devices.csv`, are both refused. The
+`-challenge <the challenge>`. A second use of the same phrase, and a host that is not in the device list, are both refused. The
 `dtw` binary in the arm64 image does not run on an x86 machine; run `scripts/push-image.sh --platform linux/amd64` (and set
 `architecture = "x86_64"`, which the script writes) if your workstation is x86 and you want to run the admin commands from that
-image, or build the webhook image from `../images/webhook` for the commands.
+image, or build the webhook image on your machine and use it for the commands (tested on x86; its entrypoint is `dtw`
+itself, so drop `--entrypoint dtw` from the function above):
+
+```bash
+docker build -f ../images/webhook/Dockerfile -t dtw-admin ../webhook
+IMG=dtw-admin
+```
 
 ## Operating it
 
 | Task | How |
 | --- | --- |
-| Add or remove a device (`devices_source = "file"`, the default) | edit `devices.csv` and `terraform apply`. The environment variable `DTW_DEVICES_SHA` changes with the file, so new environments start and read the new list; existing ones are replaced by Lambda as they idle out. Removing a device stops its renewals as soon as an environment with the new list serves the request |
-| Add or remove a device (`devices_source = "store"`) | `dtw devices add HOST SERIAL`, `dtw devices remove HOST`, or `dtw devices import devices.csv` (add `-prune` to remove devices missing from the file). It takes effect on the next request, with no deploy, except for up to `device_cache` in an environment that has the device cached |
+| Add or remove a device (`devices_source = "store"`, the default) | `dtw devices add HOST SERIAL`, `dtw devices remove HOST`, or `dtw devices import devices.csv` (add `-prune` to remove devices missing from the file). It takes effect on the next request, with no deploy, except for up to `device_cache` in an environment that has the device cached |
+| Add or remove a device (`devices_source = "file"`) | edit `devices.csv` and `terraform apply`. The environment variable `DTW_DEVICES_SHA` changes with the file, so new environments start and read the new list; existing ones are replaced by Lambda as they idle out. Removing a device stops its renewals as soon as an environment with the new list serves the request |
 | New image (webhook, nginx, step-ca) | `scripts/push-image.sh`, then `terraform apply` |
 | SCEP decrypter and webhook certificates | expire after 1 year. `scripts/pki.sh renew-leaves`, then set `roll` to a new value in `terraform.tfvars` and apply, so new environments read them |
 | Intermediate | valid 3 years. Re-enable the root key, sign a new one, disable it again; or sign externally |
@@ -223,6 +241,39 @@ and device lookup of the test worked with that policy.
 | The public URL | every path except `/scep/<provisioner>` and `/healthz` returned 404; `OPTIONS`, `PUT`, `DELETE` and `PATCH` 403, `TRACE` 405; a body over 1 MiB 413 (5 MiB and 7 MiB too); a URL of 9,000 characters 414; no step-ca endpoint other than SCEP was reachable, including with `..` and encoded dots |
 | The logs | 154,677 CloudWatch events: none contained a phrase, a challenge, a device serial number, a private key or an Authorization header. Hostnames appear (the webhook's decision lines). Every request's query string appears in step-ca's own request line, which for a GET `PKIOperation` includes the whole encrypted message (see the limitations) |
 
+### Third live test (2026-12-03): this README followed step by step, twice
+
+Two more deployments from an empty directory, each followed by `terraform destroy` and an audit (nothing left but KMS keys pending
+deletion): file mode (the default at the time: 60 devices in the secret, `name = "dtw-pr5a"`), and `devices_source = "store"` with
+`device_cache = "30s"` and `ledger_retention_days = 60` (100 devices imported; `name = "dtw-pr5b"`).
+
+| Check | Result |
+| --- | --- |
+| Foundation, ceremony, image, function | 3 applies and `pki.sh init` 22 s; `push-image.sh` (arm64 built on an x86 host) 35 s; the function was answering 1.2 to 1.7 s after the last apply |
+| Enrollment, each device with its own phrase, 12-way parallel | 60 of 60 on the first try in both installs (about 15 a second); renewals 60 of 60 (24 a second) |
+| Replay, an unlisted host, a renewal with another key, 12 clients racing for one phrase | refused, refused, refused, exactly 1 succeeded (both installs) |
+| Removing a device | file mode: after `terraform apply` the next renewal was refused. Store mode with `device_cache = "30s"`: the removed device renewed for 25 s more and was refused from 31 s |
+| An empty list in store mode | every request refused, with the log line "the device list in the datastore is empty" |
+| TTL (store mode with retention) | the table's TTL specification `ENABLED` on `ttl`; a use record carried `ttl` = used time + 60 days exactly; 192 of 583 items carried it (ledger rows and use records, no phrase, pin or device). Without retention the specification is `DISABLED` |
+| The role | file mode: `dynamodb:GetItem`, `PutItem`, `Query`, `DescribeTable`, `ssm:GetParameters`, `secretsmanager:GetSecretValue` on the one secret; store mode: the same without Secrets Manager. No AccessDenied in either log |
+| CloudTrail against the ledger | `kms:Sign` events by the function's role: 139 for 125 ledger rows plus 14 environment starts, and 142 for 130 rows plus 12 starts: exact in both |
+| The public URL | the same as in the second test (404 for every other path, 403 or 405 for other methods, 413 above 1 MiB, 414 for 9,000 characters); `/scep` itself answers a 301 to `/scep/` |
+| The logs | 3,047 and 2,949 CloudWatch events: no phrase, challenge, serial number, private key or Authorization header (hostnames appear) |
+| First environment | initialisation 0.4 to 0.5 s (1.3 s for the first); environments started 12 to 14 times for 125 to 130 certificates |
+
+### After the default changed to the table (2026-12-03)
+
+`devices_source` now defaults to `"store"`. One more deployment (`name = "dtw-pr5g"`) followed the Deploy section as written, with no `devices_file`
+and no other device setting: no secret was created (`terraform state list` shows none), the function answered `GetCACaps` with an empty device list (`dtw devices count` 0)
+until `dtw devices import devices.csv` (60 devices) loaded it. Then 60 of 60 enrollments on the first try (p50 0.53 s, p95 1.25 s), a replay,
+an unlisted host and a different-key renewal refused, 12 racing clients gave 1 success, 58 of 58 renewals of devices that kept their key, a removed device's renewal
+refused on its next request (no cache), and the public URL and the logs checked as before (no phrase, challenge, serial number, key or Authorization header in
+3,755 events). Then `devices_source = "file"` with `devices_file`: `terraform plan` added the secret and its version and changed the role and the function (2 to add,
+2 to change), a removed device was refused and a kept one renewed, the race and replay checks passed again. Setting `devices_file` without `devices_source = "file"`,
+or `devices_source = "file"` without `devices_file`, fails at plan time with a message that says what to change. With the default back in place the plan for that
+file-mode state destroys the secret and its version, drops the `GetSecretValue` statement, and replaces `DTW_DEVICES_SECRET` and `DTW_DEVICES_SHA` with
+`DTW_DEVICES_FROM_STORE=true` (0 to add, 2 to change, 2 to destroy; not applied). Destroyed afterwards, nothing left but two KMS keys pending deletion.
+
 ### Limitations found
 
 - **The first start after a deployment varies from 1 s to 15 s.** Initialisation took 8.5 s, 2.95 s, 0.99 s, 0.83 s and, once, hit the
@@ -258,13 +309,14 @@ from AWS's price list.
 
 ## Where the device list lives
 
-By default the allowlist is `devices_file`, kept in a Secrets Manager secret ($0.40 a month plus $0.06 for its version) that each new
-execution environment reads when it starts. A secret holds 64 KB, so the list is limited to about **1,000 to 2,850 devices**
-(typically about 1,500, depending on the length of the hostnames, serial numbers and notes), and changing it starts new
-environments. For a larger fleet, or to change devices without a deploy, keep the list in the DynamoDB state table:
+By default (`devices_source = "store"`) the allowlist lives in the DynamoDB state table, with no limit on the number of devices and
+no deploy to change it. The alternative, `devices_source = "file"` with `devices_file`, keeps it in a Secrets Manager secret
+($0.40 a month plus $0.06 for its version) that each new execution environment reads when it starts: a secret holds 64 KB,
+so that list is limited to about **1,000 to 2,850 devices** (typically about 1,500, depending on the length of the hostnames,
+serial numbers and notes), and changing it starts new environments. The default:
 
 ```hcl
-devices_source = "store"      # default "file"; leave devices_file empty
+devices_source = "store"      # the default; leave devices_file empty
 device_cache   = "30s"        # optional; a removed device stays allowed this long (at most 10m). Default: no cache
 ```
 
@@ -282,7 +334,7 @@ month; the first import costs about $0.05 in write units). The function's role a
 list is written only by the administrator running `dtw`. A store the function cannot read refuses every request (it fails closed),
 and an empty list refuses every request too, with a warning in the log at start.
 
-**Moving from the file to the table**: set `devices_source = "store"`, clear `devices_file`, run `terraform apply` (this deletes the
+**Moving from the file to the table** (only if you chose `"file"`): set `devices_source = "store"` (or remove the line), clear `devices_file`, run `terraform apply` (this deletes the
 secret and starts new environments with the store setting), and load the list with `dtw devices import devices.csv`. The table exists
 since the first apply and the import does not need the function, so import **first** to avoid a gap: until the list is loaded every
 request is refused. **Moving back** is the reverse (`dtw devices export > devices.csv`, then `devices_source = "file"`).
@@ -331,14 +383,15 @@ all of them share Lambda's 4 KB limit; a precondition checks the total (the root
 
 ```bash
 terraform destroy
-# Parameter Store values are written by pki.sh, not Terraform:
+# Parameter Store values are written by pki.sh, not Terraform (the prefix is `terraform output pki_ssm_prefix`;
+# /dtw/dtw-lambda here is for name = "dtw-lambda": use your own name):
 aws ssm delete-parameters --region us-east-1 --names \
   /dtw/dtw-lambda/root-crt /dtw/dtw-lambda/intermediate-crt /dtw/dtw-lambda/decrypter-crt \
   /dtw/dtw-lambda/decrypter-key /dtw/dtw-lambda/webhook-chain /dtw/dtw-lambda/webhook-key
 rm -rf pki-out images.auto.tfvars devices.csv
 ```
 
-`terraform destroy` removes the function, its URL, the repository (with `force_delete`), the table, the secret, the role and the
+`terraform destroy` removes the function, its URL, the repository (with `force_delete`), the table, the device secret (only in file mode), the role and the
 log group. The two KMS keys go into pending deletion for `kms_deletion_window_days` (7 to 30); AWS does not bill a key that is
 pending deletion. A table with point-in-time recovery leaves a system backup for up to 35 days at no charge.
 

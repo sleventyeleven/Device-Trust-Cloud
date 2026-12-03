@@ -184,7 +184,7 @@ next intermediate (before $(printf '%s' "$INTERMEDIATE_LIFETIME") are up).
 MSG
   fi
   echo
-  echo "Next: scripts/push-image.sh, then set service_enabled and devices_file and run terraform apply."
+  echo "Next: scripts/push-image.sh, then set service_enabled = true (the device list lives in the table; devices_source = \"file\" and devices_file keep it in a secret instead, see the README) and run terraform apply, then load the devices with dtw devices import."
 }
 
 cmd_renew_leaves() {

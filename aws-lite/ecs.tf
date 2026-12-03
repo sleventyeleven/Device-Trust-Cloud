@@ -72,9 +72,10 @@ locals {
     "AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
     "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT",
   ]
-  drop_all_capabilities = { capabilities = { drop = ["ALL"] } }
-  init_capabilities     = { capabilities = { drop = [for c in local.default_capabilities : c if c != "CHOWN"] } }
-  stepca_capabilities   = { capabilities = { drop = [for c in local.default_capabilities : c if c != "NET_BIND_SERVICE"] } }
+  # `add = []` is written out because ECS returns it: left unset, every plan after an apply shows a new task definition.
+  drop_all_capabilities = { capabilities = { add = [], drop = ["ALL"] } }
+  init_capabilities     = { capabilities = { add = [], drop = [for c in local.default_capabilities : c if c != "CHOWN"] } }
+  stepca_capabilities   = { capabilities = { add = [], drop = [for c in local.default_capabilities : c if c != "NET_BIND_SERVICE"] } }
 
   log_options = {
     "awslogs-group"  = aws_cloudwatch_log_group.this.name
@@ -175,7 +176,7 @@ locals {
       user                   = tostring(local.nginx_uid)
       readonlyRootFilesystem = true
       linuxParameters        = local.drop_all_capabilities
-      portMappings           = [{ containerPort = local.nginx_port, protocol = "tcp" }]
+      portMappings           = [{ containerPort = local.nginx_port, hostPort = local.nginx_port, protocol = "tcp" }]
       environment            = [{ name = "DTW_SCEP_PROVISIONER", value = var.enroll_provisioner }]
       mountPoints            = [{ sourceVolume = "tmp", containerPath = "/tmp" }]
       dependsOn = [
@@ -222,7 +223,9 @@ resource "aws_ecs_task_definition" "this" {
     name = "tmp"
   }
 
-  container_definitions = jsonencode(local.container_definitions)
+  # ECS returns these three keys as empty lists when they are unset, so they are named here: without them every plan after an
+  # apply wanted to replace the task definition (and with it the running task).
+  container_definitions = jsonencode([for c in local.container_definitions : merge({ portMappings = [], systemControls = [], volumesFrom = [] }, c)])
 
   lifecycle {
     precondition {

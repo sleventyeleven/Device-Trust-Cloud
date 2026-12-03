@@ -196,7 +196,7 @@ A disabled key version is still billed; with HSM keys that is about \$2.50 a mon
 MSG
   fi
   echo
-  echo "Next: scripts/push-images.sh, then set service_enabled = true and devices_file and apply."
+  echo "Next: scripts/push-images.sh, then set service_enabled = true (the device list lives in Firestore; devices_source = \"file\" and devices_file keep it in a secret instead, see the README), apply, and load the devices with dtw devices import."
 }
 
 cmd_renew_leaves() {

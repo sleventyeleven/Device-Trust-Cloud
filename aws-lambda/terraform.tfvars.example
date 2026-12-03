@@ -16,17 +16,22 @@ root_key_enabled = true
 
 # Second apply, after pki.sh init and push-image.sh (which writes images.auto.tfvars):
 # service_enabled = true
-# devices_file    = "devices.csv"   # hostname,serial per line
+#
+# The device list lives in the DynamoDB table by default (devices_source = "store", recommended): leave devices_file unset,
+# then load the list with `dtw devices import devices.csv` after the apply (see "Deploy" in the README).
 
 # Optional. 512 MB gives the function about 0.29 vCPU; 128 MB is too slow.
 # memory_mb            = 512
 # reserved_concurrency = 10        # caps concurrent environments (and the load on the datastore); -1 leaves it unreserved
 
-# Optional: keep the device list in the DynamoDB table instead of a Secrets Manager secret. No secret is created, there is
-# no limit on the number of devices, and `dtw devices import/add/remove` changes the list without a deploy. Leave
-# devices_file unset. See "Where the device list lives" in the README.
+# The default, "store": no secret is created, there is no limit on the number of devices, and
+# `dtw devices import/add/remove` changes the list without a deploy. See "Where the device list lives" in the README.
 # devices_source = "store"
 # device_cache   = "30s"           # a removed device stays allowed this long in an environment that has it cached (at most 10m)
+#
+# The alternative: keep the list in a file, held in a Secrets Manager secret (about 1,000 to 2,850 devices; changing it needs an apply).
+# devices_source = "file"
+# devices_file   = "devices.csv"   # hostname,serial per line
 
 # Optional: expire ledger rows and enrollment use records (DynamoDB TTL). At least cert_lifetime plus 7 days.
 # ledger_retention_days = 90

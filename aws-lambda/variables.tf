@@ -105,7 +105,7 @@ variable "log_retention_days" {
 }
 
 variable "devices_file" {
-  description = "Path to the device allowlist CSV (hostname,serial per line), read at plan time. Required when service_enabled and devices_source = \"file\"; leave empty with \"store\". Stored in Secrets Manager, whose 64 KB limit holds roughly 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serial numbers and notes); changing it starts new execution environments"
+  description = "Path to the device allowlist CSV (hostname,serial per line), read at plan time. Only for devices_source = \"file\" (then required when service_enabled); leave empty with the default \"store\". Stored in Secrets Manager, whose 64 KB limit holds roughly 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serial numbers and notes); changing it starts new execution environments"
   type        = string
   default     = ""
 }
@@ -201,17 +201,17 @@ variable "extra_environment" {
 
 variable "devices_source" {
   description = <<-EOT
-    Where the webhook reads the list of devices that may enroll. "file" (default): the devices_file CSV, kept in a
-    Secrets Manager secret and read when an execution environment starts, so changing it starts new environments;
-    it holds up to about 1,000 to 2,850 devices (typically about 1,500, a 64 KB secret). "store": the devices live in the
-    state table (the DynamoDB table Terraform makes), are looked up by key on every request and are managed with
+    Where the webhook reads the list of devices that may enroll. "store" (default): the devices live in the state table
+    (the DynamoDB table Terraform makes), are looked up by key on every request and are managed with
     `dtw devices import/add/remove` from a laptop, so a change takes effect at once with no redeploy and there is no
-    practical limit (10,000 devices occupy about 3 MB, under a cent a month). With "store" no secret is created, the
-    function has no Secrets Manager permission, devices_file must be empty, and the list starts empty: nothing can
-    enroll until you run `dtw devices import`. See aws-lambda/README.md.
+    practical limit (10,000 devices occupy about 3 MB, under a cent a month). No secret is created, the function has
+    no Secrets Manager permission, devices_file must be empty, and the list starts empty: nothing can enroll until you
+    run `dtw devices import`. "file": the devices_file CSV, kept in a Secrets Manager secret and read when an
+    execution environment starts, so changing it starts new environments; it holds up to about 1,000 to 2,850
+    devices (typically about 1,500, a 64 KB secret). See aws-lambda/README.md.
   EOT
   type        = string
-  default     = "file"
+  default     = "store"
 
   validation {
     condition     = contains(["file", "store"], var.devices_source)
@@ -220,7 +220,7 @@ variable "devices_source" {
 }
 
 variable "device_cache" {
-  description = "With devices_source = \"store\": remember a device for this long (a Go duration such as 30s; at most 10m) instead of reading it from the table on every request. Empty (default) reads every time. A device removed from the list stays allowed for up to this long, in each execution environment that has it cached. Ignored with \"file\""
+  description = "With devices_source = \"store\": remember a device for this long (a Go duration such as 30s; at most 10m) instead of reading it from the table on every request. Empty (default) reads every time. A device removed from the list stays allowed for up to this long, in each execution environment that has it cached. Not allowed with \"file\""
   type        = string
   default     = ""
 

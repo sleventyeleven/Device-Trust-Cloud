@@ -65,11 +65,20 @@ month plus $0.50 per certificate). Three alternatives keep the same SCEP enrollm
 same install scripts, hold the intermediate key in a non-exportable cloud KMS key, and run
 step-ca (no database) with the webhook on a container that costs very little:
 
-| Directory | Cloud | Runtime | Rough cost |
-| --- | --- | --- | --- |
-| [`gcp-lite/`](gcp-lite/README.md) | Google Cloud | Cloud Run, Cloud KMS HSM, Firestore | about $5 a month |
-| [`aws-lambda/`](aws-lambda/README.md) | AWS | one Lambda function (container image) behind a function URL, KMS, DynamoDB | about $3 a month |
-| [`aws-lite/`](aws-lite/README.md) | AWS | one Fargate task behind an HTTPS ALB, KMS, DynamoDB | about $35 to $45 a month |
+| Directory | Cloud | Runtime | Rough cost | When to pick it |
+| --- | --- | --- | --- | --- |
+| [`gcp-lite/`](gcp-lite/README.md) | Google Cloud | Cloud Run, Cloud KMS HSM, Firestore | about $5 a month | **Recommended on Google Cloud** |
+| [`aws-lambda/`](aws-lambda/README.md) | AWS | one Lambda function (container image) behind a function URL, KMS, DynamoDB | about $3 a month | **Recommended on AWS** |
+| [`aws-lite/`](aws-lite/README.md) | AWS | one Fargate task behind an HTTPS ALB, KMS, DynamoDB | about $35 to $45 a month | The always-on alternative on AWS: a custom domain, or a policy that forbids public function URLs |
+
+**Recommended path: `gcp-lite/` or `aws-lambda/`, with the device list in the datastore.** Both
+default to `devices_source = "store"`: the allowed devices live in the Firestore database or the
+DynamoDB table that the deployment already has, are loaded and changed from a laptop with
+`dtw devices import/add/remove` (no redeploy, no secret, no limit on the number), and optionally
+expire old ledger rows with `ledger_retention_days`. Keeping the list in a CSV file held in a secret
+(`devices_source = "file"`, with `devices_file = "devices.csv"`) still works and is documented in each
+README as the alternative. `aws-lite/` keeps `"file"` as its default for now; set
+`devices_source = "store"` there to use the table.
 
 They give up OCSP/CRL, a CA console and per-certificate telemetry, and replace them with
 short-lived certificates, an issuance ledger, cloud audit logs and an optional
