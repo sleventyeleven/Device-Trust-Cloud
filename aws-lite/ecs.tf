@@ -28,7 +28,7 @@ locals {
     clean "$INTERMEDIATE_CRT" > ${local.config_dir}/intermediate.crt
     clean "$WEBHOOK_CHAIN"    > ${local.config_dir}/webhook-chain.crt
     clean "$WEBHOOK_KEY"      > ${local.config_dir}/webhook.key
-    clean "$DEVICES"          > ${local.config_dir}/devices.csv
+    ${local.devices_write}
     dc=$(clean "$DECRYPTER_CRT" | base64 | tr -d '\n')
     dk=$(clean "$DECRYPTER_KEY" | base64 | tr -d '\n')
     conf=$CA_JSON
@@ -40,9 +40,9 @@ locals {
     # the device list) run as different users, neither of them root. chmod
     # first: after the chown this process no longer owns the files.
     cd ${local.config_dir}
-    chmod 400 root.crt intermediate.crt ca.json webhook-chain.crt webhook.key devices.csv
+    chmod 400 root.crt intermediate.crt ca.json webhook-chain.crt webhook.key${local.devices_file_arg}
     chown ${local.stepca_uid}:${local.stepca_uid} root.crt intermediate.crt ca.json
-    chown ${local.webhook_uid}:${local.webhook_uid} webhook-chain.crt webhook.key devices.csv
+    chown ${local.webhook_uid}:${local.webhook_uid} webhook-chain.crt webhook.key${local.devices_file_arg}
     # nginx's scratch space (see the "tmp" volume): a new volume belongs to root.
     chmod 700 ${local.nginx_tmp_init_dir}
     chown ${local.nginx_uid}:${local.nginx_uid} ${local.nginx_tmp_init_dir}
@@ -72,9 +72,10 @@ locals {
     "AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
     "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT",
   ]
-  drop_all_capabilities = { capabilities = { drop = ["ALL"] } }
-  init_capabilities     = { capabilities = { drop = [for c in local.default_capabilities : c if c != "CHOWN"] } }
-  stepca_capabilities   = { capabilities = { drop = [for c in local.default_capabilities : c if c != "NET_BIND_SERVICE"] } }
+  # `add = []` is written out because ECS returns it: left unset, every plan after an apply shows a new task definition.
+  drop_all_capabilities = { capabilities = { add = [], drop = ["ALL"] } }
+  init_capabilities     = { capabilities = { add = [], drop = [for c in local.default_capabilities : c if c != "CHOWN"] } }
+  stepca_capabilities   = { capabilities = { add = [], drop = [for c in local.default_capabilities : c if c != "NET_BIND_SERVICE"] } }
 
   log_options = {
     "awslogs-group"  = aws_cloudwatch_log_group.this.name
@@ -97,15 +98,16 @@ locals {
       environment = [
         { name = "CA_JSON", value = local.ca_json },
       ]
-      secrets = [
+      secrets = concat([
         { name = "ROOT_CRT", valueFrom = "${local.param_arn}/root-crt" },
         { name = "INTERMEDIATE_CRT", valueFrom = "${local.param_arn}/intermediate-crt" },
         { name = "DECRYPTER_CRT", valueFrom = "${local.param_arn}/decrypter-crt" },
         { name = "DECRYPTER_KEY", valueFrom = "${local.param_arn}/decrypter-key" },
         { name = "WEBHOOK_CHAIN", valueFrom = "${local.param_arn}/webhook-chain" },
         { name = "WEBHOOK_KEY", valueFrom = "${local.param_arn}/webhook-key" },
-        { name = "DEVICES", valueFrom = aws_secretsmanager_secret.devices.arn },
-      ]
+        ], local.devices_from_file ? [
+        { name = "DEVICES", valueFrom = aws_secretsmanager_secret.devices[0].arn },
+      ] : [])
       mountPoints = [
         { sourceVolume = "cfg", containerPath = local.config_dir },
         { sourceVolume = "tmp", containerPath = local.nginx_tmp_init_dir },
@@ -139,23 +141,28 @@ locals {
       user                   = tostring(local.webhook_uid)
       readonlyRootFilesystem = true
       linuxParameters        = local.drop_all_capabilities
-      command = [
+      command = concat([
         "serve",
         "-listen", "127.0.0.1:${local.webhook_port}",
         "-tls-cert", "${local.config_dir}/webhook-chain.crt",
         "-tls-key", "${local.config_dir}/webhook.key",
-        "-devices", "${local.config_dir}/devices.csv",
+        ], local.devices_args, [
         "-enroll-provisioner", var.enroll_provisioner,
         "-renew-provisioner", var.renew_provisioner,
         # A static ca.json cannot hold a webhook signing secret, so step-ca
         # signs with an empty key. The listener is on loopback and the task's
         # security group exposes only nginx, so only this task can call it.
         "-no-signing-secret",
-      ]
-      environment = [
+      ])
+      environment = concat([
         { name = "DTW_DB", value = "dynamodb://${aws_dynamodb_table.state.name}?region=${var.region}" },
         { name = "AWS_REGION", value = var.region },
-      ]
+        ], local.devices_from_file || var.device_cache == "" ? [] : [
+        { name = "DTW_DEVICE_CACHE", value = var.device_cache },
+        ], var.ledger_retention_days == 0 ? [] : [
+        { name = "DTW_LEDGER_RETENTION", value = "${local.ledger_retention_hours}h" },
+        { name = "DTW_CERT_LIFETIME", value = var.cert_lifetime },
+      ])
       dependsOn        = [{ containerName = "init", condition = "SUCCESS" }]
       mountPoints      = [{ sourceVolume = "cfg", containerPath = local.config_dir, readOnly = true }]
       logConfiguration = { logDriver = "awslogs", options = merge(local.log_options, { "awslogs-stream-prefix" = "webhook" }) }
@@ -169,7 +176,7 @@ locals {
       user                   = tostring(local.nginx_uid)
       readonlyRootFilesystem = true
       linuxParameters        = local.drop_all_capabilities
-      portMappings           = [{ containerPort = local.nginx_port, protocol = "tcp" }]
+      portMappings           = [{ containerPort = local.nginx_port, hostPort = local.nginx_port, protocol = "tcp" }]
       environment            = [{ name = "DTW_SCEP_PROVISIONER", value = var.enroll_provisioner }]
       mountPoints            = [{ sourceVolume = "tmp", containerPath = "/tmp" }]
       dependsOn = [
@@ -216,7 +223,9 @@ resource "aws_ecs_task_definition" "this" {
     name = "tmp"
   }
 
-  container_definitions = jsonencode(local.container_definitions)
+  # ECS returns these three keys as empty lists when they are unset, so they are named here: without them every plan after an
+  # apply wanted to replace the task definition (and with it the running task).
+  container_definitions = jsonencode([for c in local.container_definitions : merge({ portMappings = [], systemControls = [], volumesFrom = [] }, c)])
 
   lifecycle {
     precondition {
@@ -228,8 +237,16 @@ resource "aws_ecs_task_definition" "this" {
       error_message = "With ecr_tag_mutability = IMMUTABLE the task runs images by digest: run scripts/push-images.sh, which writes stepca_image, nginx_image and webhook_image to images.auto.tfvars (or set them yourself)."
     }
     precondition {
-      condition     = var.devices_file != ""
-      error_message = "service_enabled needs devices_file, the allowlist CSV the webhook enforces."
+      condition     = !local.devices_from_file || var.devices_file != ""
+      error_message = "service_enabled needs devices_file, the allowlist CSV the webhook enforces (or devices_source = \"store\", with the devices in the state table)."
+    }
+    precondition {
+      condition     = local.devices_from_file || var.devices_file == ""
+      error_message = "devices_file is not used with devices_source = \"store\": the devices live in the state table (load them with dtw devices import). Remove devices_file."
+    }
+    precondition {
+      condition     = var.device_cache == "" || !local.devices_from_file
+      error_message = "device_cache only applies with devices_source = \"store\"."
     }
   }
 }
@@ -249,7 +266,7 @@ resource "aws_ecs_service" "this" {
   # devices_file and applying once replaces the task.
   force_new_deployment = true
   triggers = {
-    devices = sha256(file(var.devices_file))
+    devices = local.devices_from_file ? sha256(file(var.devices_file)) : "store"
   }
 
   # Start the new task before stopping the old one.

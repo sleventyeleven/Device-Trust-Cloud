@@ -58,10 +58,16 @@ data "aws_iam_policy_document" "execution" {
     resources = ["${local.param_arn}/*"]
   }
 
-  statement {
-    sid       = "DeviceList"
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.devices.arn]
+  # Only when the device list is a secret (devices_source = "file"). In store mode
+  # the list is read by the task role from the state table, below.
+  dynamic "statement" {
+    for_each = local.devices_from_file ? [1] : []
+
+    content {
+      sid       = "DeviceList"
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = [aws_secretsmanager_secret.devices[0].arn]
+    }
   }
 }
 
@@ -89,6 +95,11 @@ data "aws_iam_policy_document" "task" {
   }
 
   statement {
+    # Also covers the device list in devices_source = "store", which needs nothing
+    # more: the lookup is GetItem (a strongly consistent read by key); a device or
+    # its serial number is written and removed with TransactWriteItems, which IAM
+    # authorises through the item actions it contains (PutItem, DeleteItem); and
+    # listing for the admin commands is Query. See webhook/README.md.
     sid = "WebhookState"
     actions = [
       "dynamodb:GetItem",

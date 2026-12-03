@@ -190,7 +190,32 @@ variable "webhook_image" {
 }
 
 variable "devices_file" {
-  description = "CSV of hostname,serial lines the webhook enforces. Required when service_enabled. Stored in Secret Manager; editing it and applying creates a new revision"
+  description = "CSV of hostname,serial lines the webhook enforces. Only for devices_source = \"file\" (then required when service_enabled); leave empty with the default \"store\". Stored in Secret Manager (64 KiB per version: roughly 1,000 to 2,850 devices, typically about 1,500, depending on the length of the hostnames, serial numbers and notes); editing it and applying creates a new revision"
+  type        = string
+  default     = ""
+}
+
+variable "devices_source" {
+  description = <<-EOT
+    Where the webhook reads the list of devices that may enroll. "store" (default): the devices live in the Firestore
+    database (the one Terraform makes), are looked up by document ID on every request and are managed with `dtw
+    devices import/add/remove` from a laptop, so a change takes effect at once with no redeploy and there is no
+    practical limit (10,000 devices fit well inside Firestore's free quota). No devices secret is created,
+    devices_file must be empty, and the list starts empty: nothing can enroll until you run `dtw devices import`.
+    "file": the devices_file CSV, kept in a Secret Manager secret and mounted into the service, so changing it
+    creates a new revision; it holds up to about 1,000 to 2,850 devices (typically about 1,500). See gcp-lite/README.md.
+  EOT
+  type        = string
+  default     = "store"
+
+  validation {
+    condition     = contains(["file", "store"], var.devices_source)
+    error_message = "devices_source must be \"file\" or \"store\"."
+  }
+}
+
+variable "device_cache" {
+  description = "With devices_source = \"store\": remember a device for this long (a Go duration such as 30s; at most 10m) instead of reading it from Firestore on every request. Empty (default) reads every time. A device removed from the list stays allowed for up to this long. Not allowed with \"file\""
   type        = string
   default     = ""
 }
@@ -256,4 +281,22 @@ variable "registry_immutable_tags" {
   EOT
   type        = bool
   default     = true
+}
+
+variable "ledger_retention_days" {
+  description = <<-EOT
+    0 (default): the issuance ledger and the enrollment use records are kept forever, as always. A number of days:
+    a Firestore TTL policy is created on their "expire_at" field and the webhook marks each ledger document and use
+    record to expire that many days after it is written (but never before its certificate or phrase has expired,
+    plus 7 days). Must be at least cert_lifetime plus 7 days, because /validate needs the ledger row of every
+    certificate that has not expired. Firestore bills TTL deletes as ordinary deletes (cents at fleet scale).
+    Records written before this was turned on have no expiry: delete them with `dtw prune`.
+  EOT
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.ledger_retention_days >= 0 && floor(var.ledger_retention_days) == var.ledger_retention_days
+    error_message = "ledger_retention_days must be 0 or a whole number of days."
+  }
 }

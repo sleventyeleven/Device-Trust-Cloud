@@ -14,6 +14,7 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/api/iterator"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -32,11 +33,29 @@ import (
 type Firestore struct {
 	c      *firestore.Client
 	prefix string
+
+	// retention, if positive, puts an "expire_at" timestamp on ledger and use
+	// documents, which Firestore deletes after when a TTL policy covers that field
+	// (see retention.go).
+	retention time.Duration
 }
 
-var _ Store = (*Firestore)(nil)
+func (s *Firestore) setRetention(d time.Duration) { s.retention = d }
 
-func openFirestore(target string) (Store, error) {
+var (
+	_ Store    = (*Firestore)(nil)
+	_ retainer = (*Firestore)(nil)
+	_ pruner   = (*Firestore)(nil)
+)
+
+// expireField is the field a Firestore TTL policy is told to watch.
+const expireField = "expire_at"
+
+func openFirestore(target string) (Store, error) { return openFirestoreOpts(target) }
+
+// openFirestoreOpts is openFirestore with extra client options, which the tests use
+// to count the requests the store makes.
+func openFirestoreOpts(target string, opts ...option.ClientOption) (Store, error) {
 	u, err := url.Parse(target)
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("firestore target must look like firestore://PROJECT[/DATABASE]: %q", target)
@@ -51,7 +70,7 @@ func openFirestore(target string) (Store, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c, err := firestore.NewClientWithDatabase(ctx, u.Host, db)
+	c, err := firestore.NewClientWithDatabase(ctx, u.Host, db, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("open firestore: %w", err)
 	}
@@ -137,19 +156,24 @@ func (s *Firestore) AddPhrase(ctx context.Context, phrase string, now, expires t
 	return id, nil
 }
 
-func (s *Firestore) loadPhrases(ctx context.Context) ([]Phrase, error) {
+// loadPhrases reads the phrase documents. Only withUses also reads every use
+// document to count how many hosts used each phrase, so only the admin listing
+// asks for it.
+func (s *Firestore) loadPhrases(ctx context.Context, withUses bool) ([]Phrase, error) {
 	uses := map[int64]int{}
-	it := s.col("uses").Documents(ctx)
-	defer it.Stop()
-	for {
-		d, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
+	if withUses {
+		it := s.col("uses").Documents(ctx)
+		defer it.Stop()
+		for {
+			d, err := it.Next()
+			if errors.Is(err, iterator.Done) {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			uses[asInt64(d.Data()["phrase_id"])]++
 		}
-		if err != nil {
-			return nil, err
-		}
-		uses[asInt64(d.Data()["phrase_id"])]++
 	}
 
 	var out []Phrase
@@ -180,12 +204,15 @@ func (s *Firestore) loadPhrases(ctx context.Context) ([]Phrase, error) {
 	return out, nil
 }
 
-// ListPhrases returns every phrase, oldest first.
-func (s *Firestore) ListPhrases(ctx context.Context) ([]Phrase, error) { return s.loadPhrases(ctx) }
+// ListPhrases returns every phrase, oldest first, with its use count.
+func (s *Firestore) ListPhrases(ctx context.Context) ([]Phrase, error) {
+	return s.loadPhrases(ctx, true)
+}
 
 // ActivePhrases returns the phrases that are neither revoked nor expired at now.
+// It reads only the phrase documents and leaves Uses at zero.
 func (s *Firestore) ActivePhrases(ctx context.Context, now time.Time) ([]Phrase, error) {
-	all, err := s.loadPhrases(ctx)
+	all, err := s.loadPhrases(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -225,6 +252,18 @@ func (s *Firestore) Enroll(ctx context.Context, phraseID int64, host, txn string
 	err := s.c.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		ok = false // a retried transaction starts over
 		use := s.col("uses").Doc(useDoc(phraseID, host))
+		// With retention on, a use must outlive its phrase, or the phrase could be
+		// used again; read the phrase first (a transaction reads before it writes).
+		var useExp time.Time
+		if s.retention > 0 {
+			expires := now
+			if ph, err := tx.Get(s.col("phrases").Doc(strconv.FormatInt(phraseID, 10))); err == nil {
+				expires = fromTS(asInt64(ph.Data()["expires"]))
+			} else if !notFound(err) {
+				return err
+			}
+			useExp = useExpiry(s.retention, now, expires).UTC()
+		}
 		snap, err := tx.Get(use)
 		switch {
 		case err == nil:
@@ -233,9 +272,11 @@ func (s *Firestore) Enroll(ctx context.Context, phraseID int64, host, txn string
 				return nil // already used, and not by this same request
 			}
 		case notFound(err):
-			if err := tx.Create(use, map[string]any{
-				"phrase_id": phraseID, "device": host, "txn": txn, "used_at": ts(now),
-			}); err != nil {
+			doc := map[string]any{"phrase_id": phraseID, "device": host, "txn": txn, "used_at": ts(now)}
+			if s.retention > 0 {
+				doc[expireField] = useExp
+			}
+			if err := tx.Create(use, doc); err != nil {
 				return err
 			}
 		default:
@@ -368,11 +409,15 @@ func (s *Firestore) RecordIssued(ctx context.Context, c Issued) error {
 	if c.Serial == "" {
 		return errors.New("certificate has no serial number")
 	}
-	_, err := s.col("issued").Doc(docID(c.Serial)).Set(ctx, map[string]any{
+	doc := map[string]any{
 		"serial": c.Serial, "host": c.Host, "provisioner": c.Provisioner, "txn": c.Txn,
 		"not_before": ts(c.NotBefore), "not_after": ts(c.NotAfter), "key_sha256": c.KeySHA256,
 		"dns_names": strings.Join(c.DNSNames, ","), "recorded_at": ts(c.RecordedAt),
-	})
+	}
+	if s.retention > 0 {
+		doc[expireField] = ledgerExpiry(s.retention, c).UTC()
+	}
+	_, err := s.col("issued").Doc(docID(c.Serial)).Set(ctx, doc)
 	return err
 }
 
@@ -430,4 +475,16 @@ func sortIssued(out []Issued) {
 		}
 		return out[i].Serial < out[j].Serial
 	})
+}
+
+// deleteIssued removes one ledger row (used by Prune).
+func (s *Firestore) deleteIssued(ctx context.Context, serial string) error {
+	_, err := s.col("issued").Doc(docID(serial)).Delete(ctx)
+	return err
+}
+
+// deleteUse removes one use record (used by Prune).
+func (s *Firestore) deleteUse(ctx context.Context, phraseID int64, host string) error {
+	_, err := s.col("uses").Doc(useDoc(phraseID, host)).Delete(ctx)
+	return err
 }

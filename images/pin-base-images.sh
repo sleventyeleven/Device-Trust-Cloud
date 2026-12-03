@@ -32,9 +32,9 @@ cd "$(dirname "$0")"
 status=0
 for df in */Dockerfile; do
   while IFS= read -r line; do
-    # FROM name:tag[@sha256:digest] [AS stage]
-    [[ $line =~ ^FROM[[:space:]]+([^[:space:]@]+)(@sha256:[0-9a-f]+)?([[:space:]]+AS[[:space:]]+[^[:space:]]+)?[[:space:]]*$ ]] || continue
-    ref=${BASH_REMATCH[1]}; old=${BASH_REMATCH[2]#@}
+    # FROM [--platform=...] name:tag[@sha256:digest] [AS stage]
+    [[ $line =~ ^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?([^[:space:]@]+)(@sha256:[0-9a-f]+)?([[:space:]]+AS[[:space:]]+[^[:space:]]+)?[[:space:]]*$ ]] || continue
+    ref=${BASH_REMATCH[2]}; old=${BASH_REMATCH[3]#@}
     [[ $ref == *:* ]] || { echo "$df: $ref has no tag to resolve" >&2; status=1; continue; }
     new=$(docker buildx imagetools inspect "$ref" 2>/dev/null | awk '/^Digest:/{print $2; exit}')
     [ -n "$new" ] || { echo "$df: could not resolve $ref" >&2; status=1; continue; }
@@ -43,7 +43,7 @@ for df in */Dockerfile; do
     else
       echo "$df: $ref ${old:-(not pinned)} -> $new"
       if [ "$write" = 1 ]; then
-        sed -i -E "s#^(FROM[[:space:]]+)${ref//./\\.}(@sha256:[0-9a-f]+)?([[:space:]]|\$)#\1${ref}@${new}\3#" "$df"
+        sed -i -E "s#^(FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?)${ref//./\\.}(@sha256:[0-9a-f]+)?([[:space:]]|\$)#\1${ref}@${new}\4#" "$df"
       else
         status=3
       fi

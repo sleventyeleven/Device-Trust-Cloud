@@ -1,0 +1,6 @@
+# Shell scripts, Terraform (they hold the init scripts that run in the containers) and Dockerfiles must keep LF line endings
+# on every platform: a CRLF checkout breaks them (the aws-lite init script fails with "set: -: invalid option").
+*.sh text eol=lf
+*.tf text eol=lf
+Dockerfile text eol=lf
+*.tfvars.example text eol=lf

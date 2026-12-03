@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,14 +17,20 @@ import (
 	"unicode"
 
 	"github.com/sleventyeleven/Device-Trust-Cloud/webhook/internal/allowlist"
+	"github.com/sleventyeleven/Device-Trust-Cloud/webhook/internal/devicelist"
 	"github.com/sleventyeleven/Device-Trust-Cloud/webhook/internal/server"
 	"github.com/sleventyeleven/Device-Trust-Cloud/webhook/internal/store"
 )
 
 func cmdServe(args []string, e env) error {
+	var envErr error // a malformed value in an environment variable that sets a flag default
 	fs := newFlags("serve", e)
 	db := dbFlag(fs, e)
 	devices := fs.String("devices", e.getenv("DTW_DEVICES"), "allowlist file, lines of HOSTNAME,SERIAL[,note] (env DTW_DEVICES)")
+	fromStore := fs.Bool("devices-from-store", envBool(e, "DTW_DEVICES_FROM_STORE", &envErr), "read the device list from the datastore (see 'devices import') instead of a file; exclusive with -devices (env DTW_DEVICES_FROM_STORE)")
+	deviceCache := fs.Duration("device-cache", envDuration(e, "DTW_DEVICE_CACHE", &envErr), "with -devices-from-store, remember a device for this long instead of reading it on every request; off (0) by default. A device removed from the list stays allowed for up to this long on a server that has it cached (env DTW_DEVICE_CACHE)")
+	retention := fs.Duration("ledger-retention", envDuration(e, "DTW_LEDGER_RETENTION", &envErr), "make the datastore delete ledger and use records this long after they are written (DynamoDB TTL, Firestore TTL policy; both must be enabled on the datastore, see the README). Off (0) by default, nothing expires. Must be at least -cert-lifetime plus 7 days. Not for SQLite: use the prune command (env DTW_LEDGER_RETENTION)")
+	certLifetime := fs.Duration("cert-lifetime", envDuration(e, "DTW_CERT_LIFETIME", &envErr), "the lifetime step-ca gives certificates, which -ledger-retention is checked against (env DTW_CERT_LIFETIME)")
 	enrollProv := fs.String("enroll-provisioner", e.getenv("DTW_ENROLL_PROVISIONER"), "name of the SCEP provisioner for enrollment: phrase challenge, single use, pins the host's key (env DTW_ENROLL_PROVISIONER)")
 	renewProv := fs.String("renew-provisioner", e.getenv("DTW_RENEW_PROVISIONER"), "name of the SCEP provisioner for renewal: allowed only with the key the host enrolled with, no phrase (env DTW_RENEW_PROVISIONER)")
 	listen := fs.String("listen", "127.0.0.1:8081", "address to listen on")
@@ -37,8 +44,21 @@ func cmdServe(args []string, e env) error {
 		return err
 	}
 
-	if *devices == "" {
-		return usageErr(e, "an allowlist is required: pass -devices or set DTW_DEVICES")
+	if envErr != nil {
+		return usageErr(e, "%v", envErr)
+	}
+	switch {
+	case *devices != "" && *fromStore:
+		return usageErr(e, "choose one device list, not both: -devices FILE (DTW_DEVICES) or -devices-from-store (DTW_DEVICES_FROM_STORE)")
+	case *devices == "" && !*fromStore:
+		return usageErr(e, "an allowlist is required: pass -devices FILE (or set DTW_DEVICES), or -devices-from-store (or set DTW_DEVICES_FROM_STORE) to keep it in the datastore")
+	case *deviceCache != 0 && !*fromStore:
+		return usageErr(e, "-device-cache only applies with -devices-from-store")
+	}
+	if *retention != 0 {
+		if err := store.ValidateRetention(*retention, *certLifetime); err != nil {
+			return usageErr(e, "-ledger-retention: %v", err)
+		}
 	}
 	if *enrollProv == "" && *renewProv == "" {
 		return usageErr(e, "name the provisioner(s) to serve: -enroll-provisioner and/or -renew-provisioner")
@@ -71,19 +91,40 @@ func cmdServe(args []string, e env) error {
 		return usageErr(e, "-validate-token-file is empty")
 	}
 
-	list, err := allowlist.Load(*devices)
-	if err != nil {
-		return err
+	var list *allowlist.List
+	if !*fromStore {
+		if list, err = allowlist.Load(*devices); err != nil {
+			return err
+		}
 	}
-	st, err := store.Open(*db)
+	st, err := store.OpenWith(*db, store.Options{LedgerRetention: *retention})
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
 	logger := slog.New(slog.NewTextHandler(e.stderr, nil))
+	var devs server.Allowlist
+	var deviceCount any
+	if !*fromStore {
+		devs, deviceCount = list, list.Len()
+	} else {
+		dl, err := devicelist.New(st, devicelist.Options{CacheTTL: *deviceCache})
+		if err != nil {
+			return usageErr(e, "%v", err)
+		}
+		devs = dl
+		deviceCount = "datastore"
+		// One cheap read, so an empty list or an unreachable datastore shows in the log at start.
+		if first, err := st.ListDevices(context.Background(), "", 1); err != nil {
+			logger.Warn("could not read the device list; requests will fail until the datastore answers", "error", err)
+		} else if len(first) == 0 {
+			logger.Warn("the device list in the datastore is empty, so every request is refused; add devices with 'devices import'")
+		}
+	}
+
 	h, err := server.New(server.Config{
-		Allowlist:         list,
+		Allowlist:         devs,
 		State:             st,
 		SigningSecrets:    secrets,
 		AllowEmptySecret:  *noSecret,
@@ -110,7 +151,7 @@ func cmdServe(args []string, e env) error {
 		}
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: kp.GetCertificate}
 	}
-	logger.Info("listening", "addr", *listen, "tls", useTLS, "path", server.ChallengePath, "devices", list.Len(),
+	logger.Info("listening", "addr", *listen, "tls", useTLS, "path", server.ChallengePath, "devices", deviceCount, "device-cache", *deviceCache, "ledger-retention", *retention,
 		"enroll-provisioner", *enrollProv, "renew-provisioner", *renewProv, "unsigned-ok", *noSecret,
 		"validate", validateToken != "")
 
@@ -180,4 +221,32 @@ func (r *keyPairReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate
 	}
 	r.cert, r.certMod, r.keyMod = &c, cs.ModTime(), ks.ModTime()
 	return r.cert, nil
+}
+
+// envBool reads a boolean flag default from the environment. A value that is set
+// but not a boolean is recorded in *bad rather than silently read as false, which
+// for DTW_DEVICES_FROM_STORE would mean serving a different list than intended.
+func envBool(e env, name string, bad *error) bool {
+	v := strings.TrimSpace(e.getenv(name))
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil && *bad == nil {
+		*bad = fmt.Errorf("%s must be true or false, not %q", name, v)
+	}
+	return b
+}
+
+// envDuration reads a duration flag default from the environment, such as "30s".
+func envDuration(e env, name string, bad *error) time.Duration {
+	v := strings.TrimSpace(e.getenv(name))
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil && *bad == nil {
+		*bad = fmt.Errorf("%s must be a duration such as 30s or 2m, not %q", name, v)
+	}
+	return d
 }

@@ -13,6 +13,7 @@ package allowlist
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -96,42 +97,85 @@ func (l *List) load() error {
 		return err
 	}
 
-	devices := map[string]Device{}
-	serials := map[string]string{} // serial -> hostname that has it
-	sc := bufio.NewScanner(f)
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), string(rune(0xFEFF))))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		cols := strings.SplitN(line, ",", 3)
-		if len(cols) < 2 {
-			return fmt.Errorf("%s line %d: expected HOSTNAME,SERIAL[,note]", l.path, n)
-		}
-		host, err := challenge.NormalizeSerial(cols[0])
-		if err != nil {
-			return fmt.Errorf("%s line %d: hostname: %w", l.path, n, err)
-		}
-		serial, err := challenge.NormalizeSerial(cols[1])
-		if err != nil {
-			return fmt.Errorf("%s line %d: serial: %w", l.path, n, err)
-		}
-		if _, dup := devices[host]; dup {
-			return fmt.Errorf("%s line %d: hostname %s appears more than once", l.path, n, host)
-		}
-		// Two hosts sharing a serial could answer for each other's challenge.
-		if other, dup := serials[serial]; dup {
-			return fmt.Errorf("%s line %d: serial %s is already used by %s", l.path, n, serial, other)
-		}
-		d := Device{Hostname: host, Serial: serial}
-		if len(cols) == 3 {
-			d.Note = strings.TrimSpace(cols[2])
-		}
-		devices[host], serials[serial] = d, host
-	}
-	if err := sc.Err(); err != nil {
+	list, err := Parse(f, l.path)
+	if err != nil {
 		return err
+	}
+	devices := make(map[string]Device, len(list))
+	for _, d := range list {
+		devices[d.Hostname] = d
 	}
 	l.devices, l.mtime, l.size = devices, fi.ModTime(), fi.Size()
 	return nil
+}
+
+// NewDevice returns the device with hostname, serial and note in normalised
+// form: the hostname and serial as challenge.NormalizeSerial makes them, the note
+// trimmed. It is the one place a device's fields are checked, so every way of
+// supplying a device (the file, a datastore import, the command line) agrees on
+// what is acceptable.
+func NewDevice(hostname, serial, note string) (Device, error) {
+	host, err := challenge.NormalizeSerial(hostname)
+	if err != nil {
+		return Device{}, fmt.Errorf("hostname: %w", err)
+	}
+	ser, err := challenge.NormalizeSerial(serial)
+	if err != nil {
+		return Device{}, fmt.Errorf("serial: %w", err)
+	}
+	return Device{Hostname: host, Serial: ser, Note: strings.TrimSpace(note)}, nil
+}
+
+// ParseLine parses one line of the file format, HOSTNAME,SERIAL[,note]. Blank
+// lines and '#' comments report blank. Errors do not name the line; Parse adds
+// that.
+func ParseLine(raw string) (d Device, blank bool, err error) {
+	line := strings.TrimSpace(strings.TrimPrefix(raw, string(rune(0xFEFF))))
+	if line == "" || strings.HasPrefix(line, "#") {
+		return Device{}, true, nil
+	}
+	cols := strings.SplitN(line, ",", 3)
+	if len(cols) < 2 {
+		return Device{}, false, errExpectedColumns
+	}
+	note := ""
+	if len(cols) == 3 {
+		note = cols[2]
+	}
+	d, err = NewDevice(cols[0], cols[1], note)
+	return d, false, err
+}
+
+var errExpectedColumns = fmt.Errorf("expected HOSTNAME,SERIAL[,note]")
+
+// Parse reads a device list in the file format and returns its devices in file
+// order. name is only used in error messages, which name the offending line. It
+// enforces what the allowlist promises: each hostname appears once, and no two
+// hosts share a serial number (they could answer for each other's challenge).
+func Parse(r io.Reader, name string) ([]Device, error) {
+	var out []Device
+	hosts := map[string]bool{}
+	serials := map[string]string{} // serial -> hostname that has it
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
+		d, blank, err := ParseLine(sc.Text())
+		if blank {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s line %d: %w", name, n, err)
+		}
+		if hosts[d.Hostname] {
+			return nil, fmt.Errorf("%s line %d: hostname %s appears more than once", name, n, d.Hostname)
+		}
+		if other, dup := serials[d.Serial]; dup {
+			return nil, fmt.Errorf("%s line %d: serial %s is already used by %s", name, n, d.Serial, other)
+		}
+		out = append(out, d)
+		hosts[d.Hostname], serials[d.Serial] = true, d.Hostname
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

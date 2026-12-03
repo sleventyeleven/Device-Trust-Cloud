@@ -267,6 +267,20 @@ heredocs and `templatefile()` output, so the VM's startup script begins with
 `#!/bin/bash\r`. The modules now strip them. If you see this on an older
 copy, run `sed -i 's/\r$//'` over the `.tf` files or check out with LF.
 
+The same happens in `aws-lite/` and `gcp-lite/`, whose init and start scripts are heredocs in `ecs.tf` and `run.tf`: the
+`init` container of the Fargate task stops with `set: -: invalid option` and `umask: 077: octal number out of range` in
+its log (`/ecs/<name>`, stream `init/...`), the task never starts and the load balancer answers 503. The repository's
+`.gitattributes` keeps `*.sh`, `*.tf` and Dockerfiles at LF; on a checkout made before that, convert the files
+(`sed -i 's/\r$//'`) and apply again.
+
+### `scripts/pki.sh` or `alb-cert` fails with "certificate is not yet valid" or ACM says "valid in the future"
+
+A certificate starts at the clock of the machine (or the Docker VM) that issued it. If that clock is a few seconds ahead of
+the cloud's (seen on a Windows laptop, 4 to 5 seconds), the next step refuses it: `openssl verify` inside `pki.sh init`
+("error 9 ... certificate is not yet valid"), or `acm import-certificate` in `aws-lite`'s `alb-cert`. Run the step again
+(`scripts/pki.sh init` can be repeated; `alb-cert` now backdates its certificate by five minutes), and resynchronise the
+clock (`w32tm /resync` on Windows, with Docker Desktop restarted afterwards if its VM clock is the one that drifted).
+
 ### `terraform apply` fails with `404 Requested entity was not found` on every `google_privateca_certificate`
 
 Seen on the first `apply` of a fresh environment, right after the

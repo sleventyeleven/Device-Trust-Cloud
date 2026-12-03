@@ -7,7 +7,7 @@ trades away a managed CA's revocation endpoints and console for short-lived
 certificates, an issuance ledger and Cloud Audit Logs.
 
 > **Status: applied, tested and destroyed on a real project (2026-12-01, twice: once while building it,
-> once more following this README alone).** It is the
+> once more following this README alone; and twice more on 2026-12-03, again from this README).** It is the
 > Cloud Run counterpart of [aws-lite](../aws-lite/README.md). The full flow below ran end
 > to end: three applies, the ceremony on HSM keys, images, enrollment, replay and
 > unknown-host refusal, renewal, the ledger, a device-list change, leaf renewal, a bad
@@ -23,7 +23,7 @@ certificates, an issuance ledger and Cloud Audit Logs.
                     ├─ step-ca   signs with the KMS intermediate, no database
                     └─ webhook   per-device challenges, single-use phrases, ledger ──▶ Firestore
  Cloud KMS: root key (optional) and intermediate key, both non-exportable
- Secret Manager: certificates, the two software keys, the device allowlist
+ Secret Manager: certificates and the two software keys (and the device allowlist only with devices_source = "file")
 ```
 
 - **Intermediate key**: a non-exportable Cloud KMS key. step-ca never holds it; the
@@ -61,7 +61,14 @@ it is **destroyed** (a version scheduled for destruction still bills for the who
 30 days by default), and a disabled root key still bills. Hence: `root_mode = "external"`
 removes one key, and for a test use `kms_destroy_scheduled_duration = "86400s"` (set when
 the key is created; it cannot be changed later). With `min_instances = 1` the service has
-no cold start, at roughly $5 to $7 more (an estimate, not measured).
+no cold start, at roughly **$13 to $16.50 a month more** (2 vCPU and 0.5 GiB kept allocated across the three containers, at
+Cloud Run's list price for an idle minimum instance; the earlier "$5 to $7" was wrong). Measured on the live service: one
+instance billable every second (60 s a minute), 0.5 GiB of memory allocated continuously and no CPU allocated while idle; the
+report on the bill is what settles the CPU part. Measured again on 2026-12-03 over 18 idle minutes (Cloud Monitoring, no request
+in the window): billable instance time 1,082 s, memory allocation 541 GiB-s, CPU allocation 0 vCPU-s. At $0.0000025 per GiB-second
+and per vCPU-second (the idle minimum-instance rates as listed; confirm on the pricing page) that is about $0.0045 an hour
+(about $3.2 a month) for the memory alone, and about $0.0225 an hour (about $16 a month) if the 2 vCPU are billed at the idle rate
+as well. The bill has not been read yet, so the range stands.
 
 ## Deploy
 
@@ -88,22 +95,33 @@ scripts/pki.sh init
 #    Artifact Registry under content-derived tags, and writes images.auto.tfvars with their digests
 scripts/push-images.sh
 
-# 4. The service. Put hostname,serial lines in devices.csv first
+# 4. The service. The device list lives in the Firestore database (devices_source = "store", the default),
+#    so there is nothing to put in terraform.tfvars but:
 #    service_enabled = true
-#    devices_file    = "devices.csv"
 terraform apply
 terraform output enroll_url
+
+# 5. Load the devices (hostname,serial per line in devices.csv); nothing can enroll until you do.
+#    This uses the dtw helper defined in the next section.
+dtw devices import devices.csv -dry-run && dtw devices import devices.csv
 ```
+
+**Recommended: the device list in Firestore (the default).** No devices secret is created, there is no limit on the
+number of devices, and `dtw devices add/remove/import` changes the list at once with no deploy. If you would rather keep
+the list in a file (a Secret Manager secret, about 1,000 to 2,850 devices, changed with `terraform apply`), set
+`devices_source = "file"` and `devices_file = "devices.csv"` in step 4 and skip step 5; see "Device list in a file" below.
+`devices_source` defaults to `"store"` in this root (it was `"file"` in earlier versions of this README; nothing had been
+deployed from them).
 
 `/healthz` is not reachable from outside: Google's front end reserves that path and
 answers 404, which is harmless. The startup probe reaches it inside the instance.
 
 Point the SCEP profile at `enroll_url`, with the provisioner names as in `variables.tf`.
 Keep your real `devices.csv` out of version control; it holds device serial numbers (this
-directory's `.gitignore` already excludes it). For `ceremony_members`, use the identity
+directory's `.gitignore` already excludes it; after the import the list lives in Firestore). For `ceremony_members`, use the identity
 `gcloud config get-value account` prints, as `user:<that address>`.
 
-### Create a phrase and try an enrollment
+### Load the devices, create a phrase and try an enrollment
 
 The `dtw` admin commands (`webhook/README.md`) are in the webhook image that
 `push-images.sh` built and pushed, so nothing else has to be installed. They reach Firestore
@@ -112,21 +130,27 @@ with your application default credentials:
 ```bash
 IMG=$(terraform output -raw webhook_image)
 ADC=~/.config/gcloud/application_default_credentials.json   # on Windows: %APPDATA%\gcloud\...
-dtw() { docker run --rm -i -v "$PWD:/w" -v "$ADC:/adc.json:ro" -e GOOGLE_APPLICATION_CREDENTIALS=/adc.json \
+dtw() { docker run --rm -i -w /w -v "$PWD:/w" -v "$ADC:/adc.json:ro" -e GOOGLE_APPLICATION_CREDENTIALS=/adc.json \
         -e DTW_DB="$(terraform output -raw webhook_db)" "$IMG" "$@"; }
 
-dtw phrase new -wordlist /w/words.txt -expires-in 72h     # one word per line; prints only the phrase
-echo "$PHRASE" | dtw challenge -phrase-file - <SERIAL>     # the challenge a device would send
-dtw issued list                                           # every certificate step-ca issued
+dtw devices import devices.csv                                 # step 5 above: your hostname,serial list (add -dry-run first to check it)
+dtw devices count
+PHRASE=$(dtw phrase new -wordlist words.txt -expires-in 72h)   # words.txt: one word per line, at least 256 words; prints only the phrase
+echo "$PHRASE" | dtw challenge -phrase-file - <SERIAL>          # the challenge a device would send
+dtw issued list                                                # every certificate step-ca issued
 ```
+
+(Under Git Bash on Windows use `ADC="$(cygpath -m "$APPDATA/gcloud/application_default_credentials.json")"`, and set
+`MSYS_NO_PATHCONV=1` for these `docker run` commands only: `gcloud` and `scripts/push-images.sh` need the path conversion, so
+leave the variable unset for them.)
 
 To test without a managed device, use the same client the install scripts download,
 [`scepclient` from micromdm/scep](https://github.com/micromdm/scep/releases), pointed at
 `enroll_url` with `-cn <hostname>` and `-challenge <the challenge>`. The `run.app` address
 already has a publicly trusted certificate, so the client needs no extra trust to call it. A
-second use of the same phrase, and a host that is not in `devices.csv`, are both refused.
+second use of the same phrase, and a host that is not in the device list, are both refused.
 Unlike aws-lite, which has no port 80 at all, the `run.app` address answers a plain-HTTP
-request on port 80 (the test saw the connection succeed but did not record the response).
+request on port 80 with a 302 to the same path on the https address (measured 2026-12-02 and 2026-12-03).
 
 **Key ring names are permanent.** Cloud KMS never deletes a key ring or a key, and a name
 once used can never be used again in that project. After a `terraform destroy`, a new
@@ -187,7 +211,8 @@ is refused.
 
 | Task | How |
 | --- | --- |
-| Add or remove devices | edit `devices.csv`, `terraform apply` once. The service gets a new revision when the file's hash changes (the list is read when an instance starts). Removing a host stops its renewals; its certificate ends at its expiry |
+| Add or remove devices (`devices_source = "store"`, the default) | `dtw devices add HOST SERIAL`, `dtw devices remove HOST`, or `dtw devices import devices.csv` (add `-prune` to remove devices missing from the file). It takes effect on the next request, with no deploy, except for up to `device_cache` on an instance that has the device cached. Removing a host stops its renewals; its certificate ends at its expiry |
+| Add or remove devices (`devices_source = "file"`) | edit `devices.csv`, `terraform apply` once. The service gets a new revision when the file's hash changes (the list is read when an instance starts) |
 | New image (webhook change, a refreshed base image, a new step-ca) | `scripts/push-images.sh`, then `terraform apply`: the new digests in `images.auto.tfvars` change the revision template, so Cloud Run starts a new revision by itself |
 | Roll the service without a new image (new leaves) | change `roll` in `terraform.tfvars` to any new value and apply. Cloud Run reads `latest` secret versions only when a revision starts |
 | SCEP decrypter and webhook certificates | expire after 1 year. `scripts/pki.sh renew-leaves`, then roll |
@@ -200,17 +225,43 @@ is refused.
 | --- | --- |
 | OCSP and CRL for mid-term revocation | certificates last 30 days by default (`cert_lifetime`); a host removed from the allowlist cannot renew. For faster action, shorten `cert_lifetime` |
 | Per-issuance telemetry and a CA console | the webhook ledger, Cloud Audit Logs and Cloud Logging |
-| No cold start | with `min_instances = 0` the first request after idle waits about 5.5 seconds (measured after 16 minutes idle with startup CPU boost on; the spike saw 13 seconds). SCEP clients retry and a device calls rarely; set `min_instances = 1` if that matters |
+| No cold start | with `min_instances = 0` the first request after idle waits about 5.5 seconds (measured after 16 minutes idle with startup CPU boost on; the spike saw 13 seconds; 3.0 seconds after 17 minutes idle on 2026-12-03). SCEP clients retry and a device calls rarely; set `min_instances = 1` if that matters: the first request after 20.8 idle minutes then took 0.21 s |
 
 A key version's state change is not instant: a disabled root key still signed 27 and 38
 seconds after it was disabled and refused 2.5 minutes after, so treat the root as
 unusable only once a few minutes have passed. The same eventual consistency applies to IAM
 changes.
 
+## Device list in Firestore (the default)
+
+The allowlist lives in the Firestore database Terraform makes, with no size limit and no deploy to change it:
+
+```hcl
+devices_source = "store"      # the default; leave devices_file empty
+device_cache   = "30s"        # optional; a removed device stays allowed this long (at most 10m). Default: no cache
+```
+
+No devices secret (or its IAM binding) is created and the webhook gets `-devices-from-store`. The list starts empty, so load it before devices enroll, from a laptop (`DTW_DB` is the `webhook_db` output):
+
+```bash
+export DTW_DB="$(terraform output -raw webhook_db)"
+dtw devices import devices.csv -dry-run && dtw devices import devices.csv
+```
+
+A lookup is one document get per request, whatever the number of devices; 10,000 devices (two documents each) stay inside Firestore's free quota, which is $0. The runtime's `roles/datastore.user` already covers it; whoever runs `dtw devices` needs the same. To move an existing `devices.csv` and back, and the other commands, see `webhook/README.md` ("The device list").
+
+## Device list in a file (the alternative)
+
+Set `devices_source = "file"` and `devices_file = "devices.csv"` to keep the allowlist in a Secret Manager secret instead: 64 KiB per version holds about 1,000 to 2,850 devices (typically about 1,500, depending on the length of the hostnames, serial numbers and notes), and changing it creates a new revision (edit the file and `terraform apply`; the list is read when an instance starts). Skip step 5 of "Deploy". `device_cache` is not allowed in this mode, and `devices_file` is rejected in store mode (Terraform tells you which). Moving between the two is described in `webhook/README.md` ("The device list"); changing `devices_source` on a running deployment removes or creates the devices secret.
+
+## Expiring the ledger (optional)
+
+`ledger_retention_days = 90` creates a Firestore TTL policy on the `expire_at` field of the `dtw_issued` and `dtw_uses` collections and makes the webhook put that field on each ledger document and enrollment use record. It must be at least `cert_lifetime` plus 7 days (Terraform checks this for a `cert_lifetime` in whole hours), because `/validate` needs the entry of every certificate that has not expired. **Firestore bills TTL deletes as ordinary deletes** (cents at fleet scale), and runs them typically within 24 hours. Phrases, pins and devices never expire. Without Terraform: `gcloud firestore fields ttls update expire_at --collection-group=dtw_issued --enable-ttl --database=NAME`, and the same for `dtw_uses`. Documents written before it was turned on are removed with `dtw prune`. Default `0`: nothing expires.
+
 Also true: `public_access` (the invoker role for `allUsers`) is required because devices
 have no Google identity, and an organisation policy on domain-restricted sharing can forbid
-it. Only `/scep/*` answers; nginx returns 404 for anything else. The device list is limited
-by Secret Manager's 64 KiB per version (about 1,500 devices). Windows `curl` (schannel)
+it. Only `/scep/*` answers; nginx returns 404 for anything else. The device list in
+`devices_source = "file"` (not the default) is limited by Secret Manager's 64 KiB per version (about 1,000 to 2,850 devices, typically about 1,500); the default, `"store"`, has no such limit. Windows `curl` (schannel)
 refuses certificates from this CA because there is no revocation endpoint, so Windows
 scripts use the platform SCEP client or `--ssl-no-revoke`.
 
@@ -365,19 +416,61 @@ pool, root CA and signer):
 - **`kms_protection_level = "SOFTWARE"`**: the same `cloudkms:` signing worked, enrollment, replay and
   unknown-host refusal, renewal and the ledger as before.
 - **`min_instances = 1`**: one revision, always one instance; requests answered in about 0.11 s, including the
-  first after several idle minutes. Not compared against a cold start in the same run (the 5.5 s figure above is
-  from the earlier `min_instances = 0` run).
+  first after several idle minutes. Compared in the second live test below with `min_instances = 0` in the same project.
 - **The ledger read on real Firestore** (`GetIssued`, used by `/validate`): the store test suite, including the
   ledger test, passed against the deployment's database using a collection prefix of its own.
 - With `enable_kms_audit_logs = false` and `grant_run_service_agent = false` the destroy left the project's
   Cloud KMS audit configuration and the Cloud Run service agent role in place.
 
-Not proven: a custom domain, the `allUsers` binding under an organisation policy that forbids it, enrollment
-at fleet volume, calls made as the runtime account against the root key or another database (impersonating it
+### Second live test (2026-12-02): the device list in Firestore, fleet volume, expiry
+
+A new deployment (key ring `dtw-lite-4`, `SOFTWARE` keys, `devices_source = "store"`, `ledger_retention_days = 60`,
+`enable_kms_audit_logs = false` and `grant_run_service_agent = false`, so the project's existing audit configuration and
+service agent role were not touched), then destroyed.
+
+| Check | Result |
+| --- | --- |
+| Loading the list | `dtw devices import` of 5,000 devices: 80 s from a laptop (10,000 documents) |
+| Single use, replay, unlisted host, removal | 1 of 12 clients racing for one phrase succeeded; the replay and the unlisted host were refused; a removed device's renewal was refused at once |
+| Enrollment fleet, 12-way parallel, each device with its own new phrase | 2,000 devices: 99.1 percent on the first try (the failures were the client's own signing-time quirk), all within two tries; 13 to 17 a second |
+| PKIOperation, step-ca's request time | p50 192 ms with 500 phrases valid, 225 ms with 1,000 (and 100,000 extra documents), 294 ms (p95 410, p99 577) with 1,000 to 2,000. Renewals: p50 74 ms, p95 112 ms; 1,990 of 1,990 first try at 33 a second |
+| What the enrollment check costs on Firestore | it reads every valid phrase, one document read each: 2,783,319 document reads and 123,996 writes for the whole test (5,000 imports, 100,000 seeded documents, 2,000 enrollments, 1,990 renewals), about $0.9 at list price before the free quota. A phrase per device multiplies: give phrases a short life or revoke them once used |
+| TTL | both policies (`dtw_issued`, `dtw_uses`, field `expire_at`) `ACTIVE`; a ledger document carried `expire_at` = written + 60 days; a device and a pin carried none. Firestore bills TTL deletes as deletes; none happened in the test |
+| Cold start | after 16 minutes idle with `min_instances = 0`: first request 5.8 s, then 0.12 s. With `min_instances = 1`: 0.18 s after 20 idle minutes |
+| Audit log against the ledger | 3,999 ledger rows; 4,001 `AsymmetricSign` entries by the runtime service account (the 2 extra are the signature step-ca makes when an instance starts) |
+| The public URL | every path except `/scep/<provisioner>` 404; `OPTIONS`, `DELETE`, `PATCH` 403, `PUT` 411, `TRACE` 405; a body over 1 MiB 413 (up to 32 MiB); a 9,000-character URL 414; no step-ca endpoint other than SCEP reachable; plain HTTP on port 80 answers 302 to the https address |
+| The logs | 44,456 entries: no phrase, challenge, device serial number, private key or Authorization header. Hostnames appear. step-ca's own request line keeps the query string (for a GET `PKIOperation` the whole encrypted message) |
+
+Not proven: a custom domain, the `allUsers` binding under an organisation policy that forbids it, more than 2,000
+devices enrolled in one run, actual TTL deletions, calls made as the runtime account against the root key or another database (impersonating it
 needs a role nobody granted, and granting one was refused during the test), and the install scripts against this
 endpoint.
 
-Hardening added after those runs (2026-12-02), **tested locally, not on Google Cloud**: the real images, with
+### Third and fourth live runs (2026-12-03): this README followed step by step, in file mode (then the default) and with the device list in Firestore
+
+Two deployments from an empty directory (key rings `dtw-lite-5` and `dtw-lite-6`, `SOFTWARE` keys, `kms_destroy_scheduled_duration = "86400s"`,
+`enable_kms_audit_logs = false` and `grant_run_service_agent = false`, so the project's own audit configuration and service agent role
+were not touched; the project's IAM policy was identical before and after), each destroyed and audited afterwards. The first used
+`devices_file` and `min_instances = 0`; the second `devices_source = "store"`, `device_cache = "30s"`, `ledger_retention_days = 60` and
+`min_instances = 1`. This was the first time the hardened images (non-root users, Cloud Run's secret volumes read by the `nonroot` webhook,
+`/tmp` for a non-root step-ca and nginx) ran on Cloud Run with `terraform apply`, real Cloud KMS and Firestore, and the immutable-tag push: all
+of it worked.
+
+| What | Result |
+| --- | --- |
+| Apply | foundation 32 resources in 1 to 6 minutes (the second took 6), the service (3 or 2 resources) in 22 s; the service answered 0.3 to 0.5 s after the apply |
+| `scripts/pki.sh init` | 35 s; once it stopped with `error 9 ... certificate is not yet valid` because the workstation's clock was a few seconds ahead of the verifier's (see TROUBLESHOOTING.md); running it again worked |
+| Enrollment, each device with its own phrase, 12-way | 60 of 60 on the first try in both runs (14 a second, p50 0.6 s); renewals 60 of 60 (20 to 23 a second) |
+| Replay, an unlisted host, a renewal with another key, 12 clients racing for one phrase | refused, refused, refused, exactly 1 succeeded (both runs) |
+| Removing a device | file mode: renewal refused as soon as `terraform apply` returned. Store mode with `device_cache = "30s"`: refused at 14 s (the check went to an instance that had not cached the device; the cache is per instance) |
+| TTL policies (retention run) | `expire_at` `ACTIVE` on `dtw_issued` and `dtw_uses`; both kinds of document carried `expire_at` = created + 60 days to within a second; devices, pins and phrases carried none. Without retention there are no TTL policies |
+| Audit log against the ledger | file mode: 133 `AsymmetricSign` entries by the runtime service account for 129 ledger rows plus 4 instance starts; store mode: 128 for 127 rows plus 1 (one revision, one instance). The operator's own entries are the ceremony (6 and 10, the second counting a repeated `pki.sh init`) |
+| Cold start | `min_instances = 0`: 3.0 s for the first request after 17 idle minutes, then 0.09 s. `min_instances = 1`: 0.21 s after 20.8 idle minutes |
+| The public URL | the same as the second test: `/healthz` and every other path 404, `OPTIONS`/`DELETE`/`PATCH` 403, `PUT` 411, `TRACE` 405, bodies over 1 MiB 413, a 9,000-character URL 414; plain HTTP on port 80 answers 302 to the https address |
+| The logs | 1,779 and 1,677 entries: no phrase, challenge, serial number, private key or Authorization header. Hostnames appear; `dtw` logs the empty device list at start in store mode |
+| Teardown | 33 and 32 resources in 30 s to 6 minutes; the key versions show `DESTROY_SCHEDULED` for a day; nothing else left in the project |
+
+Hardening added after those runs (2026-12-02), **tested locally, then run on Google Cloud on 2026-12-03 (above)**: the real images, with
 step-ca running the `stepca_script` taken from `run.tf` and the webhook reading root-owned, mode-0444 secret-style
 files, all in one network namespace, with a test CA whose intermediate key is a file instead of Cloud KMS and a
 SQLite store instead of Firestore. step-ca, the webhook and nginx each ran as their image's non-root user, a device
@@ -385,3 +478,15 @@ enrolled through nginx, and the webhook's ledger recorded it. Not run: Cloud Run
 user, of the secret volume's ownership and mode, and of `/tmp` for a non-root user), real Cloud KMS and Firestore
 calls from the non-root containers, the immutable-tag push against Artifact Registry (the script was run against a
 local registry), and `terraform apply` of any of it. The first deploy of this version is the test of those.
+
+### After the default changed to Firestore (2026-12-03)
+
+`devices_source` now defaults to `"store"`. One more deployment (`name = "dtw-pr5h"`, key ring `dtw-lite-7`, `min_instances = 0`) followed the Deploy section as written,
+with `service_enabled = true` and no device setting: no devices secret exists (`terraform state list`), `GetCACaps` answered in 0.21 s with an empty device list,
+until `dtw devices import devices.csv` loaded it (60 devices). Then 60 of 60 enrollments on the first try (p50 0.60 s, p95 0.93 s), replay, unlisted host and a
+different-key renewal refused, 12 racing clients gave 1 success, 50 of 50 renewals, and a removed device's renewal refused at once. Public URL as before; the logs (1,792 entries)
+held no phrase, challenge, serial number, key or Authorization header. Then `devices_source = "file"` with `devices_file` (3 to add, 1 to change: the secret, its version and
+the runtime's accessor binding, and a new revision): a removed device was refused, a kept one renewed, replay and the race passed again. Setting only one of the two variables
+fails at plan time with a message that says what to change. With the default back in place the plan for that file-mode state destroys those three resources and changes
+the revision (the `-devices` argument becomes `-devices-from-store`, the `wh-devices` volume goes) (0 to add, 1 to change, 3 to destroy; not applied). Destroyed afterwards
+(33 resources); the key ring name `dtw-lite-7` is used up.

@@ -137,7 +137,7 @@ type env struct {
 
 func newEnv(t *testing.T, mod func(*Config)) *env {
 	t.Helper()
-	dir := t.TempDir()
+	dir := tempDir(t)
 	st, err := store.Open(filepath.Join(dir, "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -820,4 +820,16 @@ func TestNotifyReportsALedgerFailure(t *testing.T) {
 	if w := e.postTo(NotifyPath, body, sign(enrollSecret, body)); w.Code != http.StatusInternalServerError {
 		t.Errorf("status %d, want 500 so the failure is visible", w.Code)
 	}
+}
+
+// tempDir is t.TempDir for tests that may run as fuzz seeds, whose names contain a
+// '#' that the SQLite store refuses in a path.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "dtwtest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
 }

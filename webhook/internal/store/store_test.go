@@ -103,7 +103,7 @@ func firestoreDB() string {
 func cleanupFirestore(t *testing.T, s *Firestore) {
 	t.Helper()
 	ctx := context.Background()
-	for _, name := range []string{"meta", "phrases", "phraseidx", "uses", "pins", "issued"} {
+	for _, name := range []string{"meta", "phrases", "phraseidx", "uses", "pins", "issued", "devices", "devserials"} {
 		it := s.col(name).Documents(ctx)
 		for {
 			d, err := it.Next()
