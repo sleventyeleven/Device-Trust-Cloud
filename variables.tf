@@ -206,6 +206,61 @@ variable "mtls_gateway_machine_type" {
   default     = "e2-small"
 }
 
+# Envoy SPIFFE Gateway Configuration (optional enforcement point for SPIFFE-
+# identified AI agents / non-human workloads). Off by default: existing
+# deployments are unaffected unless this is enabled. See
+# modules/envoy_spiffe_gateway and examples/envoy-spiffe-gateway.
+variable "enable_envoy_spiffe_gateway" {
+  description = "Deploy the optional Envoy SPIFFE gateway: an mTLS enforcement point that issues its server cert off this project's intermediate CA and authorizes AI-agent / non-human-workload SVIDs by their SPIFFE URI SAN with Envoy RBAC"
+  type        = bool
+  default     = false
+}
+
+variable "envoy_gateway_name" {
+  description = "Base name for the Envoy SPIFFE gateway VM and related resources"
+  type        = string
+  default     = "envoy-spiffe-gateway"
+}
+
+variable "envoy_gateway_trust_domain" {
+  description = "SPIFFE trust domain for agent identities (spiffe://<trust_domain>/agent/<name>). Keep it distinct from device identities"
+  type        = string
+  default     = "agents.device-trust.example"
+}
+
+variable "envoy_gateway_machine_type" {
+  description = "Machine type for the Envoy SPIFFE gateway VM"
+  type        = string
+  default     = "e2-small"
+}
+
+variable "envoy_gateway_allowed_source_ranges" {
+  description = "CIDR ranges allowed to reach the Envoy gateway port. Default is open because mTLS is the authentication boundary; tighten to your agent networks where you can"
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "envoy_gateway_rbac_policies" {
+  description = "Per-identity tool scope compiled into Envoy's RBAC filter. Each policy lets the listed agents (SPIFFE path, appended to the trust domain) call the listed tool paths; a request matching no policy is denied 403. The default mirrors the local PoC (reader/writer)"
+  type = list(object({
+    name       = string
+    tool_paths = list(string)
+    agents     = list(string)
+  }))
+  default = [
+    {
+      name       = "read-tool"
+      tool_paths = ["/read_file"]
+      agents     = ["agent/reader", "agent/writer"]
+    },
+    {
+      name       = "write-tool"
+      tool_paths = ["/write_file"]
+      agents     = ["agent/writer"]
+    },
+  ]
+}
+
 # Service Account Configuration
 variable "service_account_name" {
   description = "Base name for service accounts"
@@ -376,4 +431,14 @@ output "subnet_self_link" {
 output "mtls_gateway_url" {
   description = "URL of the nginx mTLS test gateway, used to verify enrolled device certs work for TLS ClientAuth (empty if enable_mtls_test_gateway is false)"
   value       = var.enable_mtls_test_gateway ? module.mtls_test_gateway[0].mtls_gateway_url : ""
+}
+
+output "envoy_spiffe_gateway_url" {
+  description = "URL of the Envoy SPIFFE gateway for AI-agent / non-human-workload SVIDs (empty if enable_envoy_spiffe_gateway is false)"
+  value       = var.enable_envoy_spiffe_gateway ? module.envoy_spiffe_gateway[0].gateway_url : ""
+}
+
+output "envoy_spiffe_gateway_trust_domain" {
+  description = "SPIFFE trust domain the Envoy gateway authorizes agent SVIDs in (empty if disabled)"
+  value       = var.enable_envoy_spiffe_gateway ? module.envoy_spiffe_gateway[0].trust_domain : ""
 }

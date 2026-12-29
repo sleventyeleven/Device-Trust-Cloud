@@ -1,0 +1,102 @@
+# Envoy SPIFFE gateway - static bootstrap for the local PoC.
+#
+# What this proves:
+#   1. Downstream mTLS: Envoy REQUIRES a client certificate and validates it
+#      against the project trust bundle (root + intermediate). No cert, an
+#      expired cert, or a cert from an untrusted CA never reaches HTTP.
+#   2. Identity-scoped authorization: the HTTP RBAC filter keys on the client
+#      cert's SPIFFE URI SAN (authenticated.principal_name) and grants each
+#      agent only its allowed tool routes. An authenticated-but-out-of-scope
+#      call is rejected with 403 by RBAC - the case that matters.
+#
+# In the cloud deployment the gateway cert and the agent SVIDs are issued off
+# the SAME intermediate CA (Google Cloud CAS / step-ca); here they are minted
+# with OpenSSL (see gen-certs.sh) but are identical in shape. Certs are read
+# from files for the PoC; production delivers them via Envoy SDS (see README).
+
+admin:
+  address:
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+
+static_resources:
+  listeners:
+    - name: agent_gateway
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 10000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: agent_gateway
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        text_format_source:
+                          inline_string: "[%START_TIME%] spiffe=%DOWNSTREAM_PEER_URI_SAN% \"%REQ(:METHOD)% %REQ(:PATH)%\" -> %RESPONSE_CODE% (%RESPONSE_CODE_DETAILS%)\n"
+                route_config:
+                  name: tools
+                  virtual_hosts:
+                    - name: tools
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: tool_upstream }
+                http_filters:
+                  # RBAC runs BEFORE routing to the upstream. action: ALLOW
+                  # means a request must match at least one policy (principal
+                  # AND permission) or it is denied with 403.
+                  - name: envoy.filters.http.rbac
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+                      rules:
+                        action: ALLOW
+                        policies:
+                          # reader and writer may call /read_file
+                          "read-tool":
+                            permissions:
+                              - url_path: { path: { exact: "/read_file" } }
+                            principals:
+                              - authenticated:
+                                  principal_name: { exact: "spiffe://agents.device-trust.example/agent/reader" }
+                              - authenticated:
+                                  principal_name: { exact: "spiffe://agents.device-trust.example/agent/writer" }
+                          # only writer may call /write_file
+                          "write-tool":
+                            permissions:
+                              - url_path: { path: { exact: "/write_file" } }
+                            principals:
+                              - authenticated:
+                                  principal_name: { exact: "spiffe://agents.device-trust.example/agent/writer" }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              # No client cert -> no TLS session -> request never starts.
+              require_client_certificate: true
+              common_tls_context:
+                tls_certificates:
+                  - certificate_chain: { filename: /etc/envoy/certs/gateway.crt }
+                    private_key: { filename: /etc/envoy/certs/gateway.key }
+                validation_context:
+                  # root + intermediate. A cert from any other CA (the rogue
+                  # agent) fails to chain here and the handshake is rejected -
+                  # forging the SPIFFE ID string is not enough.
+                  trusted_ca: { filename: /etc/envoy/certs/trust-bundle.crt }
+
+  clusters:
+    - name: tool_upstream
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: tool_upstream
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: tool, port_value: 8080 }

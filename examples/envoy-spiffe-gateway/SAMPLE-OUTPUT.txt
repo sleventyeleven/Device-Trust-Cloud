@@ -1,0 +1,71 @@
+Captured run of ./run-demo.sh on 2026-12-29.
+
+Provenance
+  Envoy    envoy version: 84305a6cb64bd55aaf606bdd53de7cd6080427a1/1.35.0/Clean/RELEASE/BoringSSL
+           image envoyproxy/envoy:distroless-v1.35.0@sha256:da99c47f08546492d19973920dc76334c592f59ad5b732a514320d959db9fa40
+  Upstream node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+  Client   OpenSSL 3.5.5 27 Jan 2026 (openssl s_client)
+
+== 1. Generate the PKI (root -> intermediate -> gateway + agent SVIDs) ==
+PKI generated in .../examples/envoy-spiffe-gateway/certs:
+  root-ca    subject=CN=Device-Trust Root CA (agents.device-trust.example)
+  int-ca     subject=CN=Device-Trust Intermediate CA
+  gateway    subject=CN=envoy-spiffe-gateway  URI:spiffe://agents.device-trust.example/gateway, DNS:localhost
+  reader     subject=CN=agent-reader  URI:spiffe://agents.device-trust.example/agent/reader
+  writer     subject=CN=agent-writer  URI:spiffe://agents.device-trust.example/agent/writer
+  rogue      subject=CN=agent-writer  URI:spiffe://agents.device-trust.example/agent/writer   (signed by ROGUE root)
+  expired    subject=CN=agent-reader  URI:spiffe://agents.device-trust.example/agent/reader   (past notAfter)
+  trust-bundle.crt = int-ca.crt + root-ca.crt (what Envoy loads as the client CA)
+
+== 3. Test matrix ==
+----------------------------------------------------------------------
+A  reader -> /read_file   (in scope)                       expect: 200 allow
+   -> HTTP/1.1 200 OK
+----------------------------------------------------------------------
+A2 writer -> /write_file  (in scope)                       expect: 200 allow
+   -> HTTP/1.1 200 OK
+----------------------------------------------------------------------
+B  reader -> /write_file  (authenticated, OUT of scope)    expect: 403 RBAC deny
+   -> HTTP/1.1 403 Forbidden   [body: "RBAC: access denied"]
+----------------------------------------------------------------------
+C  no client certificate                                   expect: TLS reject
+   -> TLS REJECTED: SSL routines:ssl3_read_bytes:tlsv13 alert certificate required:SSL alert number 116
+----------------------------------------------------------------------
+D  rogue (forged SPIFFE id, untrusted CA)                  expect: TLS reject
+   -> TLS REJECTED: SSL routines:ssl3_read_bytes:tlsv1 alert unknown ca:SSL alert number 48
+----------------------------------------------------------------------
+E  expired SVID (valid chain, past notAfter)               expect: TLS reject
+   -> TLS REJECTED: SSL routines:ssl3_read_bytes:ssl/tls alert certificate expired:SSL alert number 45
+----------------------------------------------------------------------
+
+Body returned to the allowed caller (A), proving the request reached the upstream tool:
+   {"ok":true,"tool":"/read_file","method":"GET","note":"reached the upstream tool - Envoy allowed this call"}
+
+== 4. Envoy access log (only requests that passed mTLS appear here) ==
+[2026-12-29T03:15:27.524Z] spiffe=spiffe://agents.device-trust.example/agent/reader "GET /read_file"  -> 200 (via_upstream)
+[2026-12-29T03:15:28.880Z] spiffe=spiffe://agents.device-trust.example/agent/writer "GET /write_file" -> 200 (via_upstream)
+[2026-12-29T03:15:30.216Z] spiffe=spiffe://agents.device-trust.example/agent/reader "GET /write_file" -> 403 (rbac_access_denied_matched_policy[none])
+
+Reading the results
+-------------------
+  A, A2   In-scope calls reach the upstream. The access log records WHICH SPIFFE
+          identity made each call - authorization is tied to the cert, not an IP
+          or a bearer token.
+  B       The decisive case. The reader is a fully authenticated, trusted agent;
+          its SVID chains to our CA and mTLS succeeds. It is denied /write_file
+          purely because its SPIFFE ID is not a principal in the write-tool RBAC
+          policy. Envoy returns 403 and the log says
+          rbac_access_denied_matched_policy[none] - no policy allowed it.
+  C       require_client_certificate: true means no cert => no TLS session => the
+          HTTP request never begins (TLS 1.3 alert 116, "certificate required").
+  D       The rogue cert carries a perfectly well-formed spiffe://.../agent/writer
+          URI SAN, but it is signed by a CA that is not in the trust bundle, so it
+          fails to chain (alert 48, "unknown CA"). Forging the identity STRING is
+          not enough - you need a key the trust domain actually signed.
+  E       A real, correctly-issued SVID that is simply past its notAfter is
+          rejected at the handshake (alert 45, "certificate expired"). This is why
+          short-lived SVIDs contain a compromise: a leaked cert stops working on
+          its own, without a revocation round-trip.
+
+  C, D and E never appear in the HTTP access log because they are stopped at the
+  TLS layer, before Envoy's HTTP filters (including RBAC) ever run.

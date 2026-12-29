@@ -1,0 +1,83 @@
+# Envoy SPIFFE gateway - rendered by Terraform (templatefile) and delivered to
+# the VM via instance metadata. Terminates mTLS for AI-agent / non-human
+# workloads and authorizes each tool route against the client's SPIFFE URI SAN.
+#
+# Trust domain : ${trust_domain}
+# This file is generated - edit the module's envoy.yaml.tftpl, not the copy on
+# the VM. The RBAC policies below come from the module's rbac_policies variable.
+
+admin:
+  address:
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+
+static_resources:
+  listeners:
+    - name: agent_gateway
+      address:
+        socket_address: { address: 0.0.0.0, port_value: ${gateway_port} }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: agent_gateway
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        text_format_source:
+                          inline_string: "[%START_TIME%] spiffe=%DOWNSTREAM_PEER_URI_SAN% \"%REQ(:METHOD)% %REQ(:PATH)%\" -> %RESPONSE_CODE% (%RESPONSE_CODE_DETAILS%)\n"
+                route_config:
+                  name: tools
+                  virtual_hosts:
+                    - name: tools
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: tool_upstream }
+                http_filters:
+                  - name: envoy.filters.http.rbac
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+                      rules:
+                        action: ALLOW
+                        policies:
+%{ for p in rbac_policies ~}
+                          "${p.name}":
+                            permissions:
+%{ for path in p.tool_paths ~}
+                              - url_path: { path: { exact: "${path}" } }
+%{ endfor ~}
+                            principals:
+%{ for a in p.agents ~}
+                              - authenticated:
+                                  principal_name: { exact: "spiffe://${trust_domain}/${a}" }
+%{ endfor ~}
+%{ endfor ~}
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              require_client_certificate: true
+              common_tls_context:
+                tls_certificates:
+                  - certificate_chain: { filename: /etc/envoy/certs/gateway.crt }
+                    private_key: { filename: /etc/envoy/certs/gateway.key }
+                validation_context:
+                  trusted_ca: { filename: /etc/envoy/certs/trust-bundle.crt }
+
+  clusters:
+    - name: tool_upstream
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: tool_upstream
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: ${upstream_host}, port_value: ${upstream_port} }

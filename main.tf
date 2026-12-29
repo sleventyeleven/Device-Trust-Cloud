@@ -184,6 +184,32 @@ module "mtls_test_gateway" {
   location                        = var.location
 }
 
+# Optional: Envoy SPIFFE gateway - an mTLS enforcement point for SPIFFE-
+# identified AI agents / non-human workloads. Its server cert is issued off the
+# SAME intermediate CA that signs device certs, and it authorizes each agent
+# SVID by its SPIFFE URI SAN with Envoy's RBAC filter. Off by default.
+module "envoy_spiffe_gateway" {
+  source = "./modules/envoy_spiffe_gateway"
+  count  = var.enable_envoy_spiffe_gateway ? 1 : 0
+
+  depends_on = [google_project_service.apis, time_sleep.ca_propagation]
+
+  project_id                      = var.project_id
+  gateway_name                    = var.envoy_gateway_name
+  trust_domain                    = var.envoy_gateway_trust_domain
+  ca_pool_name                    = module.ca_pool.ca_pool_name
+  intermediate_ca_name            = var.intermediate_ca_name
+  root_ca_pem_certificate         = module.root_ca.root_ca_pem_certificate
+  intermediate_ca_pem_certificate = module.intermediate_ca.intermediate_ca_pem_certificate
+  rbac_policies                   = var.envoy_gateway_rbac_policies
+  allowed_source_ranges           = var.envoy_gateway_allowed_source_ranges
+  machine_type                    = var.envoy_gateway_machine_type
+  zone                            = var.zone
+  network_name                    = module.network.network_name
+  subnet_name                     = module.network.subnet_name
+  location                        = var.location
+}
+
 # Optional: DNS validation for ACME
 resource "google_dns_managed_zone" "validation_zone" {
   count = var.acme_validation_enabled ? 1 : 0

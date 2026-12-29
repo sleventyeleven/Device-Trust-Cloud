@@ -1,0 +1,11 @@
+# The repo-root .gitignore excludes *.md, *.txt, *.crt, *.key, *.csr and
+# docker-compose*. Re-include the files this PoC ships, and make sure the
+# locally generated PKI (private keys!) is never committed.
+
+# Never commit the generated PKI.
+certs/
+
+# Ship these (overriding the repo-root ignores).
+!README.md
+!SAMPLE-OUTPUT.txt
+!docker-compose.yml

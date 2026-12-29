@@ -4,3 +4,8 @@
 *.tf text eol=lf
 Dockerfile text eol=lf
 *.tfvars.example text eol=lf
+# Envoy configs (hand-written and templated) are consumed inside Linux
+# containers - a CRLF checkout can break the YAML/template parse the same way.
+*.tftpl text eol=lf
+examples/envoy-spiffe-gateway/envoy.yaml text eol=lf
+examples/envoy-spiffe-gateway/docker-compose.yml text eol=lf

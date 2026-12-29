@@ -1,0 +1,42 @@
+# Local PoC: Envoy SPIFFE gateway in front of a mock "tool" upstream.
+#
+# Images are pinned by digest, matching this repo's convention (see
+# images/README.md). The tags are there for the reader; the digest is what
+# runs. Refresh the same way the other images are refreshed.
+#
+#   docker compose up        # start the gateway + upstream
+#   ./run-demo.sh            # drive the A-E test matrix from the host
+#   docker compose down      # stop and remove
+
+services:
+  # The thing the agent is allowed to call. No auth of its own - Envoy has
+  # already proven identity and scope before anything reaches here.
+  tool:
+    image: node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+    command: ["node", "/srv/tool-server.js"]
+    volumes:
+      - ./tool-server.js:/srv/tool-server.js:ro
+    user: "1000:1000"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    expose: ["8080"]
+
+  # The enforcement point. Terminates mTLS, validates the SVID chain against
+  # the project trust bundle, and authorizes each tool route against the
+  # client's SPIFFE URI SAN with the RBAC filter.
+  gateway:
+    image: envoyproxy/envoy:distroless-v1.35.0@sha256:da99c47f08546492d19973920dc76334c592f59ad5b732a514320d959db9fa40
+    command:
+      ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    depends_on: [tool]
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ./certs:/etc/envoy/certs:ro
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+    ports:
+      - "10000:10000"   # the mTLS agent gateway, published to the host
