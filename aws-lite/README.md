@@ -281,6 +281,28 @@ After `scripts/pki.sh init` has signed the intermediate:
   `alb_deletion_protection` and `state_deletion_protection`, and use an SCP or a permissions boundary to stop
   `kms:ScheduleKeyDeletion` on these keys.
 
+## Optional: Envoy SPIFFE gateway for AI agents
+
+You can put an Envoy enforcement point for SPIFFE-identified AI agents in front of
+this deployment's trust fabric, without changing anything here. It is a
+**separate, standalone deployment** ([`../gateway-aws`](../gateway-aws)), not part
+of this root: a Fargate task behind a **network load balancer** (TCP passthrough,
+so Envoy - not an ALB - terminates the agent mTLS and verifies the SVID). Prove
+the behaviour free and locally first with
+[`../examples/envoy-spiffe-gateway`](../examples/envoy-spiffe-gateway).
+
+To feed the standalone gateway from this deployment, mint it a server cert off
+this step-ca's intermediate (written to `/dtw/<name>/gateway-crt` and
+`/gateway-key`):
+
+```bash
+scripts/pki.sh gateway-cert   # --trust-domain to match the gateway's trust_domain
+```
+
+Then deploy `../gateway-aws` with `pki_name` set to this deployment's `name`; it
+reads the trust from this deployment's SSM parameters. This deployment is
+untouched whether or not you run the gateway.
+
 ## Teardown
 
 ```bash

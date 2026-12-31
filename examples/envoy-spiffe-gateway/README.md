@@ -65,8 +65,22 @@ privilege for a workload that has already proven who it is.
 
 ## How this maps to the cloud deployment
 
-The gated Terraform (`modules/envoy_spiffe_gateway`, `enable_envoy_spiffe_gateway`)
-stands this same gateway up next to the existing CA, and changes only two things:
+The enforcement config in this PoC is the provider-agnostic core,
+`modules/envoy_spiffe_gateway_config` (the `envoy.yaml` here is a static mirror of
+what that module renders). Any runtime consumes that core and only supplies a
+trust source and a place to run Envoy:
+
+- **GCE VM** - `modules/envoy_spiffe_gateway`, enabled per deployment path behind
+  its own flag (root: `enable_envoy_spiffe_gateway`). It takes its trust via
+  `trust_source = "cas"` (self-issue off Cloud CAS) **or** `"secret"` (fetch
+  cert/key/bundle from Secret Manager, for step-ca / lighter paths), so it is not
+  tied to the root PKI.
+- **Cloud Run / HTTPS LB** - cannot host it: they terminate TLS and do not forward
+  the client cert. Client-cert mTLS needs TCP **passthrough** so Envoy sees the
+  cert (a VM, or an NLB in front of ECS on AWS).
+
+The gated Terraform stands this same gateway up next to a real CA, and changes
+only two things from this PoC:
 
 - **Issuance.** The gateway's server cert is signed off the project
   **intermediate CA** in Google Cloud CAS (the exact pattern

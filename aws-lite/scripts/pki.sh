@@ -18,6 +18,11 @@
 #   scripts/pki.sh renew-leaves
 #       Re-issue the decrypter and webhook certificates from the current
 #       intermediate and upload them. Then replace the task.
+#   scripts/pki.sh gateway-cert [--trust-domain DOMAIN]
+#       Mint the standalone Envoy SPIFFE gateway's server certificate off the
+#       current intermediate (spiffe://DOMAIN/gateway URI SAN) and write it to
+#       the /dtw/<name>/gateway-crt and gateway-key parameters. Then deploy
+#       ../gateway-aws with pki_name set to this deployment to stand it up.
 #
 # Needs: terraform (to read this root's outputs), the AWS CLI, docker (the Smallstep
 # CLI and KMS plugin run in a container, so nothing is installed locally).
@@ -246,10 +251,36 @@ cmd_renew_leaves() {
   echo "  aws ecs update-service --cluster $NAME --service $NAME --force-new-deployment"
 }
 
+cmd_gateway_cert() {
+  local trust_domain="agents.device-trust.example"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --trust-domain) trust_domain=$2; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  param_exists intermediate-crt || die "run init first (no intermediate yet)."
+  get_param intermediate-crt "$WORK/intermediate.crt"
+
+  echo "Gateway server certificate (spiffe://$trust_domain/gateway) from the KMS intermediate..."
+  step certificate create "$NAME-agent-gw" gw.crt gw.key --profile leaf \
+    --ca intermediate.crt --ca-kms awskms: --ca-key "$INTERMEDIATE_KEY" \
+    --san "spiffe://$trust_domain/gateway" --no-password --insecure --kty RSA --size 2048 \
+    --not-after "$LEAF_LIFETIME" --force >/dev/null
+  # Envoy serves the leaf plus the intermediate so agents can build the chain.
+  cat "$WORK/gw.crt" "$WORK/intermediate.crt" > "$WORK/gw-chain.crt"
+  put_param gateway-crt String "$WORK/gw-chain.crt"
+  put_param gateway-key SecureString "$WORK/gw.key"
+  echo
+  echo "Now deploy ../gateway-aws with  pki_name = \"$NAME\"  to stand up the gateway."
+}
+
 case "${1:-}" in
   init) shift; cmd_init "$@" ;;
   alb-cert) shift; cmd_alb_cert "$@" ;;
   renew-leaves) shift; cmd_renew_leaves ;;
-  -h|--help|"") sed -n '2,26p' "$0" ;;
+  gateway-cert) shift; cmd_gateway_cert "$@" ;;
+  -h|--help|"") sed -n '2,31p' "$0" ;;
   *) die "unknown command: $1 (try --help)" ;;
 esac

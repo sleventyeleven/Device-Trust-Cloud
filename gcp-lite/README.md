@@ -337,6 +337,27 @@ grant. So, once `scripts/pki.sh init` has finished:
    `terraform destroy` below. Cloud KMS never deletes a key or key ring, and a destroyed version stays recoverable
    for `kms_destroy_scheduled_duration` (30 days by default; it can only be set when the key is created).
 
+## Optional: Envoy SPIFFE gateway for AI agents
+
+You can put an Envoy enforcement point for SPIFFE-identified AI agents in front of
+this deployment's trust fabric, without changing anything here. It is a
+**separate, standalone deployment** ([`../gateway-gcp`](../gateway-gcp)), not part
+of this root - Envoy terminates agent mTLS and authorizes each tool call by the
+client's SPIFFE URI SAN. Prove the behaviour free and locally first with
+[`../examples/envoy-spiffe-gateway`](../examples/envoy-spiffe-gateway).
+
+To feed the standalone gateway from this deployment, mint it a server cert off
+this step-ca's intermediate (stored next to the other secrets):
+
+```bash
+scripts/pki.sh gateway-cert   # --trust-domain to match the gateway's trust_domain
+```
+
+Then deploy `../gateway-gcp` with `trust_source = "secret"` pointed at this
+deployment's secrets (`<name>-gateway-crt`, `<name>-gateway-key`, and the bundle
+`<name>-intermediate-crt`, `<name>-root-crt`); `gateway-cert` prints the exact
+values. This deployment is untouched whether or not you run the gateway.
+
 ## Teardown
 
 ```bash

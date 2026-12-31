@@ -1,10 +1,13 @@
-# Envoy SPIFFE gateway - rendered by Terraform (templatefile) and delivered to
-# the VM via instance metadata. Terminates mTLS for AI-agent / non-human
-# workloads and authorizes each tool route against the client's SPIFFE URI SAN.
+# Envoy SPIFFE gateway - rendered by Terraform (templatefile). Terminates mTLS
+# for AI-agent / non-human workloads and authorizes each tool route against the
+# client's SPIFFE URI SAN. Provider-agnostic: the consuming runtime (GCE VM,
+# Cloud Run, ECS Fargate, local docker-compose) delivers the cert, key and
+# trust bundle to the paths below.
 #
 # Trust domain : ${trust_domain}
-# This file is generated - edit the module's envoy.yaml.tftpl, not the copy on
-# the VM. The RBAC policies below come from the module's rbac_policies variable.
+# This file is generated - edit modules/envoy_spiffe_gateway_config/
+# templates/envoy.yaml.tftpl, not any copy delivered to a runtime. The RBAC
+# policies below come from the rbac_policies variable.
 
 admin:
   address:
@@ -65,10 +68,10 @@ static_resources:
               require_client_certificate: true
               common_tls_context:
                 tls_certificates:
-                  - certificate_chain: { filename: /etc/envoy/certs/gateway.crt }
-                    private_key: { filename: /etc/envoy/certs/gateway.key }
+                  - certificate_chain: { filename: ${cert_path} }
+                    private_key: { filename: ${key_path} }
                 validation_context:
-                  trusted_ca: { filename: /etc/envoy/certs/trust-bundle.crt }
+                  trusted_ca: { filename: ${trust_bundle_path} }
 
   clusters:
     - name: tool_upstream

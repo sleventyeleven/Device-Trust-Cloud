@@ -13,6 +13,12 @@
 #       Re-issue the decrypter and webhook certificates from the current
 #       intermediate and upload them. Then start a new revision (roll in
 #       terraform.tfvars).
+#   scripts/pki.sh gateway-cert [--trust-domain DOMAIN]
+#       Mint the standalone Envoy SPIFFE gateway's server certificate off the
+#       current intermediate (spiffe://DOMAIN/gateway URI SAN) and upload it to
+#       the <name>-gateway-crt / <name>-gateway-key secrets (created here if they
+#       do not exist). Then deploy ../gateway-gcp with trust_source = "secret"
+#       pointed at this deployment's secrets to stand the gateway up.
 #
 # Needs: terraform (to read this root's outputs), the gcloud CLI logged in with
 # application default credentials (gcloud auth application-default login), and
@@ -208,9 +214,45 @@ cmd_renew_leaves() {
   echo "(any new value) and run terraform apply."
 }
 
+cmd_gateway_cert() {
+  local trust_domain="agents.device-trust.example"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --trust-domain) trust_domain=$2; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  secret_has_version intermediate-crt || die "run init first (no intermediate yet)."
+  get_secret intermediate-crt "$WORK/intermediate.crt"
+
+  # Create the secret containers if they do not exist (this path is standalone:
+  # ../gateway-gcp reads these secrets, it does not create them).
+  for s in gateway-crt gateway-key; do
+    gc secrets describe "$NAME-$s" >/dev/null 2>&1 \
+      || gc secrets create "$NAME-$s" --replication-policy=automatic >/dev/null
+  done
+
+  echo "Gateway server certificate (spiffe://$trust_domain/gateway) from the KMS intermediate..."
+  step certificate create "$NAME-agent-gw" gw.crt gw.key --profile leaf \
+    --ca intermediate.crt --ca-kms cloudkms: --ca-key "$INTERMEDIATE_KEY" \
+    --san "spiffe://$trust_domain/gateway" --no-password --insecure --kty RSA --size 2048 \
+    --not-after "$LEAF_LIFETIME" --force >/dev/null
+  # Envoy serves the leaf plus the intermediate so agents can build the chain.
+  cat "$WORK/gw.crt" "$WORK/intermediate.crt" > "$WORK/gw-chain.crt"
+  put_secret gateway-crt "$WORK/gw-chain.crt"
+  put_secret gateway-key "$WORK/gw.key"
+  echo
+  echo "Now deploy ../gateway-gcp (trust_source = \"secret\") pointed at:"
+  echo "  server_cert_secret_id   = \"$NAME-gateway-crt\""
+  echo "  server_key_secret_id    = \"$NAME-gateway-key\""
+  echo "  trust_bundle_secret_ids = [\"$NAME-intermediate-crt\", \"$NAME-root-crt\"]"
+}
+
 case "${1:-}" in
   init) shift; cmd_init "$@" ;;
   renew-leaves) shift; cmd_renew_leaves ;;
-  -h|--help|"") sed -n '2,21p' "$0" ;;
+  gateway-cert) shift; cmd_gateway_cert "$@" ;;
+  -h|--help|"") sed -n '2,29p' "$0" ;;
   *) die "unknown command: $1 (try --help)" ;;
 esac

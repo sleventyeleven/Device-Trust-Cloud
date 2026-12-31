@@ -1,0 +1,17 @@
+region   = "us-east-1"
+name     = "dtw-agent-gw" # the gateway's own resources
+pki_name = "dtw-lite"     # the deployment whose /dtw/<pki_name>/ trust params the gateway reads
+
+# Empty vpc_id/subnet_ids use the default VPC and its first two subnets.
+# vpc_id     = "vpc-0123456789abcdef0"
+# subnet_ids = ["subnet-aaa", "subnet-bbb"]
+
+trust_domain = "agents.device-trust.example"
+rbac_policies = [
+  { name = "read-tool", tool_paths = ["/read_file"], agents = ["agent/reader", "agent/writer"] },
+  { name = "write-tool", tool_paths = ["/write_file"], agents = ["agent/writer"] },
+]
+
+# Before apply, mint the gateway's server cert in the feeding deployment:
+#   cd ../aws-lite && scripts/pki.sh gateway-cert --trust-domain agents.device-trust.example
+# That writes /dtw/<pki_name>/gateway-crt and /gateway-key, which this reads.

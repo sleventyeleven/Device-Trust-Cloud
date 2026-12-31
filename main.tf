@@ -4,8 +4,8 @@
 # Enable Terraform Cloud logging
 terraform {
   backend "gcs" {
-    bucket  = "device-trust-terraform-state"
-    prefix  = "terraform-state"
+    bucket = "device-trust-terraform-state"
+    prefix = "terraform-state"
   }
 }
 
@@ -38,12 +38,12 @@ module "ca_pool" {
 
   depends_on = [google_project_service.apis]
 
-  root_ca_pool_name  = var.root_ca_pool_name
-  ca_pool_name       = var.ca_pool_name
-  ca_pool_tier       = var.ca_pool_tier
+  root_ca_pool_name      = var.root_ca_pool_name
+  ca_pool_name           = var.ca_pool_name
+  ca_pool_tier           = var.ca_pool_tier
   enable_root_publishing = var.enable_root_publishing
-  enable_publishing  = var.enable_publishing
-  location           = var.location
+  enable_publishing      = var.enable_publishing
+  location               = var.location
 
   # IAM on Private CA is granted at the CA pool level. step-ca's cloudCAS
   # config only ever signs against the intermediate CA, never the root, so
@@ -58,12 +58,12 @@ module "root_ca" {
 
   depends_on = [google_project_service.apis]
 
-  root_ca_name         = var.root_ca_name
-  root_ca_pool_name    = module.ca_pool.root_ca_pool_name
-  key_algorithm        = var.root_ca_key_algorithm
-  lifetime             = var.root_ca_lifetime
-  root_ca_gcs_bucket   = var.root_ca_gcs_bucket
-  location             = var.location
+  root_ca_name       = var.root_ca_name
+  root_ca_pool_name  = module.ca_pool.root_ca_pool_name
+  key_algorithm      = var.root_ca_key_algorithm
+  lifetime           = var.root_ca_lifetime
+  root_ca_gcs_bucket = var.root_ca_gcs_bucket
+  location           = var.location
 
   deletion_protection                    = var.ca_deletion_protection
   skip_grace_period                      = var.ca_skip_grace_period
@@ -105,9 +105,9 @@ module "certificate_template" {
 
   depends_on = [google_project_service.apis]
 
-  certificate_template_name         = var.certificate_template_name
-  certificate_template_description  = var.certificate_template_description
-  location                          = var.location
+  certificate_template_name        = var.certificate_template_name
+  certificate_template_description = var.certificate_template_description
+  location                         = var.location
 
   certificate_template_iam_members = concat(["serviceAccount:${module.stepca.service_account_email}"], var.stepca_iam_members)
 }
@@ -194,20 +194,26 @@ module "envoy_spiffe_gateway" {
 
   depends_on = [google_project_service.apis, time_sleep.ca_propagation]
 
-  project_id                      = var.project_id
-  gateway_name                    = var.envoy_gateway_name
-  trust_domain                    = var.envoy_gateway_trust_domain
-  ca_pool_name                    = module.ca_pool.ca_pool_name
-  intermediate_ca_name            = var.intermediate_ca_name
-  root_ca_pem_certificate         = module.root_ca.root_ca_pem_certificate
-  intermediate_ca_pem_certificate = module.intermediate_ca.intermediate_ca_pem_certificate
-  rbac_policies                   = var.envoy_gateway_rbac_policies
-  allowed_source_ranges           = var.envoy_gateway_allowed_source_ranges
-  machine_type                    = var.envoy_gateway_machine_type
-  zone                            = var.zone
-  network_name                    = module.network.network_name
-  subnet_name                     = module.network.subnet_name
-  location                        = var.location
+  project_id   = var.project_id
+  gateway_name = var.envoy_gateway_name
+  trust_domain = var.envoy_gateway_trust_domain
+
+  # Full PKI path: self-issue the gateway's server cert off the same Cloud CAS
+  # intermediate that signs device certs, and validate agent SVIDs against the
+  # intermediate + root bundle. A lighter deployment would use trust_source =
+  # "secret" instead (see the module README).
+  trust_source         = "cas"
+  ca_pool_name         = module.ca_pool.ca_pool_name
+  intermediate_ca_name = var.intermediate_ca_name
+  trust_bundle_pem     = "${module.intermediate_ca.intermediate_ca_pem_certificate}\n${module.root_ca.root_ca_pem_certificate}"
+
+  rbac_policies         = var.envoy_gateway_rbac_policies
+  allowed_source_ranges = var.envoy_gateway_allowed_source_ranges
+  machine_type          = var.envoy_gateway_machine_type
+  zone                  = var.zone
+  network_name          = module.network.network_name
+  subnet_name           = module.network.subnet_name
+  location              = var.location
 }
 
 # Optional: DNS validation for ACME
@@ -216,8 +222,8 @@ resource "google_dns_managed_zone" "validation_zone" {
 
   depends_on = [google_project_service.apis]
 
-  name = "${var.project_id}-validation-zone"
-  dns_name = var.acme_dns_zone_name
+  name        = "${var.project_id}-validation-zone"
+  dns_name    = var.acme_dns_zone_name
   description = "DNS zone for ACME challenge validation"
 }
 
@@ -225,8 +231,8 @@ resource "google_dns_record_set" "acme_validation" {
   count = var.acme_validation_enabled ? 1 : 0
 
   managed_zone = google_dns_managed_zone.validation_zone[0].name
-  name = "${var.acme_challenge_token}.${google_dns_managed_zone.validation_zone[0].dns_name}"
-  type = "CNAME"
-  ttl  = var.acme_validation_ttl
-  rrdatas = [module.scep_gateway.scep_gateway_ip]
+  name         = "${var.acme_challenge_token}.${google_dns_managed_zone.validation_zone[0].dns_name}"
+  type         = "CNAME"
+  ttl          = var.acme_validation_ttl
+  rrdatas      = [module.scep_gateway.scep_gateway_ip]
 }

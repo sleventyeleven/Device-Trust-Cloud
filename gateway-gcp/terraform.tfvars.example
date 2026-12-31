@@ -1,0 +1,33 @@
+project_id = "my-project"
+region     = "us-central1"
+zone       = "us-central1-a"
+
+# The VM needs a VPC. The project's default VPC works; or supply your own.
+network_name = "default"
+subnet_name  = "default"
+
+# Scope your agents and tools (SPIFFE path appended to trust_domain).
+trust_domain = "agents.device-trust.example"
+rbac_policies = [
+  { name = "read-tool", tool_paths = ["/read_file"], agents = ["agent/reader", "agent/writer"] },
+  { name = "write-tool", tool_paths = ["/write_file"], agents = ["agent/writer"] },
+]
+
+# ---------------------------------------------------------------------------
+# Pick ONE trust source.
+# ---------------------------------------------------------------------------
+
+# (A) secret - point at an existing step-ca / BYO deployment's Secret Manager
+#     secrets (e.g. a gcp-lite deployment named "dtw-lite"). Mint the gateway's
+#     own server cert first with that deployment's  scripts/pki.sh gateway-cert.
+trust_source            = "secret"
+server_cert_secret_id   = "dtw-lite-gateway-crt"
+server_key_secret_id    = "dtw-lite-gateway-key"
+trust_bundle_secret_ids = ["dtw-lite-intermediate-crt", "dtw-lite-root-crt"] # intermediate first
+
+# (B) cas - self-issue the server cert off a Cloud CAS intermediate (e.g. the
+#     full-PKI root deployment). Comment out the secret block above and use:
+# trust_source         = "cas"
+# ca_pool_name         = "device-trust-ca-pool-v8"
+# intermediate_ca_name = "device-trust-intermediate"
+# trust_bundle_pem     = file("trust-bundle.pem") # intermediate + root, from the PKI's outputs

@@ -15,28 +15,6 @@ variable "trust_domain" {
   default     = "agents.device-trust.example"
 }
 
-variable "ca_pool_name" {
-  description = "Short name of the CA pool containing the intermediate CA, used to sign the gateway's server certificate (same pool device certs are issued from)"
-  type        = string
-}
-
-variable "intermediate_ca_name" {
-  description = "Short certificate_authority_id of the intermediate CA, used to sign the gateway's server certificate"
-  type        = string
-}
-
-variable "root_ca_pem_certificate" {
-  description = "PEM-encoded root CA certificate, bundled into the client CA trust file Envoy validates agent SVIDs against"
-  type        = string
-  sensitive   = true
-}
-
-variable "intermediate_ca_pem_certificate" {
-  description = "PEM-encoded intermediate CA certificate, bundled into the client CA trust file Envoy validates agent SVIDs against"
-  type        = string
-  sensitive   = true
-}
-
 variable "rbac_policies" {
   description = <<-DESC
     Declarative per-identity tool scope, compiled into Envoy's RBAC filter.
@@ -63,6 +41,84 @@ variable "rbac_policies" {
   ]
 }
 
+# --- Trust source --------------------------------------------------------------
+# How the gateway gets its server cert/key and the client-CA trust bundle. This
+# is the input that decouples the gateway from any one PKI: a full deployment
+# can self-issue off its Cloud CAS intermediate; a lighter deployment (e.g.
+# step-ca on Cloud Run, where the CA material lives only in Secret Manager and
+# never in Terraform state) feeds secret references instead.
+
+variable "trust_source" {
+  description = <<-DESC
+    Where the gateway's TLS material comes from:
+      "cas"    - self-issue the server cert off a Google Cloud CAS intermediate
+                 (set ca_pool_name, intermediate_ca_name, trust_bundle_pem). The
+                 server key is generated here and stored in Secret Manager.
+      "secret" - the server cert, server key and trust bundle are already in
+                 Secret Manager (set *_secret_id). Nothing is minted here; the
+                 VM fetches all three at boot. Use this for step-ca / BYO-cert
+                 paths where key material is kept out of Terraform state.
+  DESC
+  type        = string
+  default     = "cas"
+  validation {
+    condition     = contains(["cas", "secret"], var.trust_source)
+    error_message = "trust_source must be \"cas\" or \"secret\"."
+  }
+}
+
+# trust_source = "cas"
+variable "ca_pool_name" {
+  description = "trust_source=cas: short name of the CA pool containing the intermediate CA used to sign the gateway's server certificate"
+  type        = string
+  default     = ""
+}
+
+variable "intermediate_ca_name" {
+  description = "trust_source=cas: short certificate_authority_id of the intermediate CA used to sign the gateway's server certificate"
+  type        = string
+  default     = ""
+}
+
+variable "trust_bundle_pem" {
+  description = "trust_source=cas: PEM trust bundle (intermediate + root, in that order) Envoy validates agent SVIDs against. Delivered to the VM via instance metadata"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+# trust_source = "secret" (secret IDs in the same project; versions resolved as :latest at boot)
+variable "server_cert_secret_id" {
+  description = "trust_source=secret: Secret Manager secret ID holding the gateway server certificate chain (PEM)"
+  type        = string
+  default     = ""
+}
+
+variable "server_key_secret_id" {
+  description = "trust_source=secret: Secret Manager secret ID holding the gateway server private key (PEM)"
+  type        = string
+  default     = ""
+}
+
+variable "trust_bundle_secret_ids" {
+  description = "trust_source=secret: ordered list of Secret Manager secret IDs whose PEMs are concatenated into the client-CA trust bundle Envoy validates agent SVIDs against. Put the intermediate first, then the root (e.g. [\"<name>-intermediate-crt\", \"<name>-root-crt\"]). The VM fetches and concatenates them at boot"
+  type        = list(string)
+  default     = []
+}
+
+# --- Upstream + runtime --------------------------------------------------------
+variable "upstream_host" {
+  description = "Hostname of the upstream tool/MCP server (reachable from the VM's docker network). Defaults to the bundled mock tool container"
+  type        = string
+  default     = "tool"
+}
+
+variable "upstream_port" {
+  description = "Port of the upstream tool/MCP server"
+  type        = number
+  default     = 8080
+}
+
 variable "gateway_port" {
   description = "Port Envoy listens on for the mTLS agent gateway"
   type        = number
@@ -85,6 +141,12 @@ variable "tool_image" {
   description = "Mock upstream tool image, pinned by digest. Stands in for a real tool/MCP server; swap for your own upstream once proven"
   type        = string
   default     = "node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400"
+}
+
+variable "run_mock_upstream" {
+  description = "Run the bundled mock tool container on the VM. Set false when upstream_host points at a real external upstream"
+  type        = bool
+  default     = true
 }
 
 variable "machine_type" {
@@ -110,7 +172,7 @@ variable "subnet_name" {
 }
 
 variable "location" {
-  description = "Google Cloud location for Private CA operations (e.g., us-central1)"
+  description = "trust_source=cas: Google Cloud location for Private CA operations (e.g., us-central1)"
   type        = string
   default     = "us-central1"
 }
